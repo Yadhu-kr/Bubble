@@ -1,0 +1,32 @@
+{
+  "name": "projects/12285767220358005456",
+  "projectId": "12285767220358005456",
+  "title": "Manglish Mobile App",
+  "visibility": "PRIVATE",
+  "projectType": "PROJECT_DESIGN",
+  "origin": "STITCH",
+  "deviceType": "MOBILE",
+  "designTheme": {
+    "colorMode": "DARK",
+    "font": "OUTFIT",
+    "roundness": "ROUND_EIGHT",
+    "customColor": "#14b8a6",
+    "headlineFont": "OUTFIT",
+    "bodyFont": "GEIST",
+    "labelFont": "JETBRAINS_MONO"
+  },
+  "screens": {
+    "main_sandbox": {
+      "id": "4f612c2052a94740ad46f2a8271001c6",
+      "sourceScreen": "projects/12285767220358005456/screens/4f612c2052a94740ad46f2a8271001c6",
+      "title": "Manglish Translator",
+      "width": 780,
+      "height": 2206,
+      "htmlPath": ".stitch/designs/main_sandbox.html",
+      "screenshotPath": ".stitch/designs/main_sandbox.png"
+    }
+  },
+  "metadata": {
+    "userRole": "OWNER"
+  }
+}

@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Bubble</string>
+    <string name="process_text_action_title">Translate with Bubble</string>
+    <string name="copied_to_clipboard">Translated text copied to clipboard</string>
+    <string name="settings_title">Bubble Settings</string>
+    <string name="sandbox_title">Live Translation Sandbox (English ⟷ Manglish)</string>
+    <string name="input_placeholder">Type in English or Manglish...</string>
+    <string name="output_label">Translation Output</string>
+    <string name="convert_button">Translate</string>
+    <string name="clear_button">Clear</string>
+    <string name="latency_format">Latency: %d ms</string>
+    <string name="tier_format">Engine Tier: %s</string>
+    <string name="accessibility_service_description">Enables Bubble to automatically detect text typed in WhatsApp and Instagram to provide 1-tap in-place translation and floating smart pills.</string>
+</resources>

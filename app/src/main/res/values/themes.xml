@@ -1,0 +1,18 @@
+<resources>
+    <!-- Base application theme for Jetpack Compose -->
+    <style name="Theme.Manglish" parent="android:Theme.Material.NoActionBar">
+        <!-- Edge-to-edge handles status and navigation bars dynamically -->
+    </style>
+
+    <!-- Translucent/Invisible theme for ProcessTextActivity -->
+    <style name="Theme.Manglish.Transparent" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+</resources>

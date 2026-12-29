@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Manglish Translator</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@100..900&amp;family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&amp;family=Outfit:wght@100..900&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    "colors": {
+                        "primary-container": "#14b8a6",
+                        "on-secondary-fixed": "#00201d",
+                        "on-tertiary-fixed-variant": "#3c475a",
+                        "surface-container-low": "#181b25",
+                        "surface-dim": "#0f131c",
+                        "surface-container": "#1c1f29",
+                        "inverse-primary": "#006b5f",
+                        "on-primary-container": "#00423b",
+                        "surface-container-high": "#262a34",
+                        "outline": "#859490",
+                        "secondary-container": "#007068",
+                        "on-primary-fixed": "#00201c",
+                        "surface-container-lowest": "#0a0e17",
+                        "on-secondary": "#003733",
+                        "inverse-surface": "#dfe2ef",
+                        "on-tertiary": "#263143",
+                        "error-container": "#93000a",
+                        "secondary": "#80d5cb",
+                        "surface": "#0f131c",
+                        "background": "#0f131c",
+                        "on-background": "#dfe2ef",
+                        "on-error-container": "#ffdad6",
+                        "on-surface": "#dfe2ef",
+                        "secondary-fixed": "#9cf2e8",
+                        "tertiary": "#bcc7de",
+                        "on-secondary-container": "#9af0e5",
+                        "tertiary-container": "#9aa5bb",
+                        "tertiary-fixed-dim": "#bcc7de",
+                        "on-primary-fixed-variant": "#005048",
+                        "primary-fixed": "#71f8e4",
+                        "on-surface-variant": "#bbcac6",
+                        "on-secondary-fixed-variant": "#00504a",
+                        "surface-container-highest": "#31353f",
+                        "surface-bright": "#353943",
+                        "surface-variant": "#31353f",
+                        "on-error": "#690005",
+                        "on-tertiary-fixed": "#111c2d",
+                        "tertiary-fixed": "#d8e3fb",
+                        "on-tertiary-container": "#303b4e",
+                        "error": "#ffb4ab",
+                        "outline-variant": "#3c4947",
+                        "inverse-on-surface": "#2c303a",
+                        "surface-tint": "#4fdbc8",
+                        "on-primary": "#003731",
+                        "primary-fixed-dim": "#4fdbc8",
+                        "primary": "#4fdbc8",
+                        "secondary-fixed-dim": "#80d5cb"
+                    },
+                    "borderRadius": {
+                        "DEFAULT": "0.25rem",
+                        "lg": "0.5rem",
+                        "xl": "0.75rem",
+                        "full": "9999px"
+                    },
+                    "spacing": {
+                        "unit": "4px",
+                        "stack-md": "16px",
+                        "stack-lg": "24px",
+                        "stack-sm": "8px",
+                        "margin-mobile": "20px",
+                        "gutter": "16px"
+                    },
+                    "fontFamily": {
+                        "headline-md": ["Outfit"],
+                        "headline-xl": ["Outfit"],
+                        "headline-lg-mobile": ["Outfit"],
+                        "body-md": ["Geist"],
+                        "body-sm": ["Geist"],
+                        "label-mono": ["JetBrains Mono"],
+                        "body-lg": ["Geist"],
+                        "headline-lg": ["Outfit"]
+                    },
+                    "fontSize": {
+                        "headline-md": ["24px", { "lineHeight": "32px", "fontWeight": "600" }],
+                        "headline-xl": ["40px", { "lineHeight": "48px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+                        "headline-lg-mobile": ["28px", { "lineHeight": "34px", "fontWeight": "600" }],
+                        "body-md": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+                        "body-sm": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+                        "label-mono": ["12px", { "lineHeight": "16px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+                        "body-lg": ["18px", { "lineHeight": "28px", "fontWeight": "400" }],
+                        "headline-lg": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+                    }
+                }
+            }
+        }
+    </script>
+<style>
+        body {
+            background-color: #090D16;
+            color: #dfe2ef;
+        }
+        .glow-button {
+            box-shadow: 0 0 12px rgba(20, 184, 166, 0.2);
+        }
+    </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="font-body-md text-body-md antialiased pb-24">
+<!-- TopAppBar -->
+<header class="fixed top-0 w-full z-50 bg-surface-dim dark:bg-surface-dim bg-surface-container dark:bg-surface-container border-b border-outline-variant shadow-sm flex items-center justify-between px-margin-mobile h-16 w-full">
+<div class="flex items-center gap-3">
+<img class="w-8 h-8 rounded-full object-cover" data-alt="A small, stylized digital avatar representing a user profile, rendered in deep tech colors like cyan and dark slate, with a clean, modern vector art style. The image has a sharp, sophisticated tech vibe." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDhEriwEbP8kx_2G4RVChCbgpiahZbZW6hRbTmiPPGtHqPjdHKtJ3WjM9CTnVCj1j_1PSpnGFR1xpfJAm03HOpjQXEedEW5-GJSF9lNqmCc9iSaHYv5TRSfo_aTL0DWt6dLyuDCReS3Lf_obx64dvn3Yo0ZcSzJbcuoPykLvLAVk-cuk4zxkrYh5ygCByXdS_cheqXboyDyuYB5WbUFR4fKawd8K9bDQT3_D3QgWazoXwOutUJgN74VHFwY44Rwrmv564vGPtKCfTsM"/>
+<h1 class="font-headline-md text-headline-md-mobile md:text-headline-md font-bold text-primary dark:text-primary">Manglish</h1>
+</div>
+<div class="flex items-center gap-4">
+<span class="font-label-mono text-label-mono bg-surface-container-high px-3 py-1.5 rounded-full border border-outline-variant text-on-surface-variant hidden md:inline-flex items-center gap-2">
+                English <span class="material-symbols-outlined text-[14px]">sync_alt</span> Manglish
+            </span>
+<button class="hover:bg-surface-variant/50 transition-colors p-2 rounded-full active:scale-95 duration-200">
+<span class="material-symbols-outlined text-primary dark:text-primary">settings</span>
+</button>
+</div>
+</header>
+<main class="pt-24 px-margin-mobile max-w-3xl mx-auto space-y-stack-lg">
+<!-- Tip Banner -->
+<div class="bg-[#111827] border border-[#1E293B] rounded-xl p-4 flex items-start gap-4">
+<span class="material-symbols-outlined text-primary mt-0.5">tips_and_updates</span>
+<div>
+<h3 class="font-headline-md text-body-lg text-primary mb-1">✨ How to use in WhatsApp / any app</h3>
+<p class="font-body-sm text-body-sm text-on-surface-variant">Long-press any text, select 'Share' or 'More', and tap 'Manglish Translate' to seamlessly translate incoming messages without leaving your chat.</p>
+</div>
+</div>
+<!-- Translation Sandbox -->
+<div class="bg-[#111827] border border-[#1E293B] rounded-xl overflow-hidden shadow-lg flex flex-col">
+<!-- Input Area -->
+<div class="p-4 bg-surface-container-lowest">
+<label class="block font-label-mono text-label-mono text-on-surface-variant mb-2" for="sourceText">Type in English or Manglish</label>
+<textarea class="w-full bg-transparent border-none text-on-surface font-body-lg text-body-lg placeholder:text-on-surface-variant/50 focus:ring-0 resize-none p-0" id="sourceText" placeholder="How are you doing bro? Where are you going?" rows="3"></textarea>
+</div>
+<!-- Divider & Direction -->
+<div class="relative h-px bg-[#1E293B] flex items-center justify-center">
+<button class="absolute bg-[#111827] border border-[#1E293B] px-3 py-1 rounded-full font-label-mono text-label-mono text-primary flex items-center gap-2 hover:bg-surface-variant/50 transition-colors">
+                    EN <span class="material-symbols-outlined text-[14px]">arrow_forward</span> MANGLISH
+                </button>
+</div>
+<!-- Output Area -->
+<div class="p-4 bg-[#111827] min-h-[120px] flex flex-col justify-between">
+<p class="font-body-lg text-body-lg text-white">Sughamaano bro? Evideya pokunne?</p>
+<div class="flex flex-wrap items-center justify-between gap-4 mt-6">
+<div class="flex items-center gap-2">
+<span class="font-label-mono text-[10px] md:text-label-mono bg-[#1E293B] text-primary px-2 py-1 rounded border border-[#1E293B] flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]">bolt</span> Latency: 1 ms
+                        </span>
+<span class="font-label-mono text-[10px] md:text-label-mono bg-[#1E293B] text-on-surface-variant px-2 py-1 rounded border border-[#1E293B]">
+                            Tier: LOCAL_DETERMINISTIC
+                        </span>
+</div>
+</div>
+</div>
+<!-- Actions Footer -->
+<div class="p-4 border-t border-[#1E293B] bg-[#111827] flex flex-col sm:flex-row gap-4 items-center justify-between">
+<!-- Suggestion Chips (Scrollable) -->
+<div class="flex gap-2 overflow-x-auto w-full sm:w-auto pb-2 sm:pb-0 scrollbar-hide" style="scrollbar-width: none;">
+<button class="whitespace-nowrap px-3 py-1.5 rounded-full border border-outline-variant text-on-surface-variant font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors">How are you?</button>
+<button class="whitespace-nowrap px-3 py-1.5 rounded-full border border-outline-variant text-on-surface-variant font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors">Where going?</button>
+<button class="whitespace-nowrap px-3 py-1.5 rounded-full border border-outline-variant text-on-surface-variant font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors">Enthokkeyund?</button>
+<button class="whitespace-nowrap px-3 py-1.5 rounded-full border border-outline-variant text-on-surface-variant font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors">Good morning!</button>
+</div>
+<div class="flex items-center gap-3 w-full sm:w-auto justify-end">
+<button class="px-4 py-2 rounded-lg border border-outline-variant text-on-surface font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px]">clear_all</span> Clear
+                    </button>
+<button class="px-4 py-2 rounded-lg bg-[#14B8A6] text-white font-body-sm text-body-sm hover:bg-[#14B8A6]/90 transition-colors flex items-center gap-2 glow-button">
+<span class="material-symbols-outlined text-[18px]">content_copy</span> Copy Output
+                    </button>
+</div>
+</div>
+</div>
+<!-- Settings Section -->
+<div class="bg-[#111827] border border-[#1E293B] rounded-xl p-4 md:p-6 space-y-6">
+<h2 class="font-headline-md text-headline-md-mobile md:text-body-lg text-white border-b border-[#1E293B] pb-2">Translation Preferences</h2>
+<div class="space-y-4">
+<div class="flex items-center justify-between">
+<div>
+<p class="font-body-md text-body-md text-on-surface">Preserve Chat Personality</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant">Maintains slang, emojis, and casual tone.</p>
+</div>
+<button aria-pressed="true" class="w-12 h-6 bg-primary rounded-full relative transition-colors focus:outline-none">
+<span class="absolute right-1 top-1 bg-white w-4 h-4 rounded-full transition-transform"></span>
+</button>
+</div>
+<div class="flex items-center justify-between">
+<div>
+<p class="font-body-md text-body-md text-on-surface">Gemini AI Translation</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant">Use cloud AI for complex contexts.</p>
+</div>
+<button aria-pressed="true" class="w-12 h-6 bg-primary rounded-full relative transition-colors focus:outline-none">
+<span class="absolute right-1 top-1 bg-white w-4 h-4 rounded-full transition-transform"></span>
+</button>
+</div>
+<div class="pt-4 border-t border-[#1E293B]">
+<label class="block font-label-mono text-label-mono text-on-surface-variant mb-2">Gemini API Key</label>
+<div class="flex items-center gap-2">
+<div class="relative flex-1">
+<div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+<span class="material-symbols-outlined text-on-surface-variant text-[18px]">lock</span>
+</div>
+<input class="w-full bg-surface-container-lowest border border-[#1E293B] text-on-surface font-label-mono text-label-mono rounded-lg pl-10 pr-4 py-2 focus:border-primary focus:ring-1 focus:ring-primary transition-colors" type="password" value="AIzaSyA8_**********************"/>
+</div>
+<button class="px-4 py-2 rounded-lg border border-outline-variant text-on-surface font-body-sm text-body-sm hover:bg-surface-variant/50 transition-colors">Show</button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- BottomNavBar -->
+<nav class="md:hidden fixed bottom-0 w-full z-50 rounded-t-xl bg-surface-container dark:bg-surface-container bg-surface-container dark:bg-surface-container-high border-t border-outline-variant shadow-lg flex justify-around items-center h-20 pb-safe px-4">
+<button class="flex flex-col items-center justify-center bg-secondary-container text-on-secondary-container rounded-full px-4 py-1 hover:text-primary transition-all active:scale-90 duration-150">
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">translate</span>
+<span class="font-label-mono text-label-mono font-headline-md text-headline-md text-primary mt-1">Translate</span>
+</button>
+<button class="flex flex-col items-center justify-center text-on-surface-variant hover:text-primary transition-all active:scale-90 duration-150">
+<span class="material-symbols-outlined">history</span>
+<span class="font-label-mono text-label-mono mt-1">History</span>
+</button>
+<button class="flex flex-col items-center justify-center text-on-surface-variant hover:text-primary transition-all active:scale-90 duration-150">
+<span class="material-symbols-outlined">settings</span>
+<span class="font-label-mono text-label-mono mt-1">Settings</span>
+</button>
+</nav>
+<script>
+        // Simple script to handle toggle buttons visual state (basic functionality for UI demo)
+        document.querySelectorAll('button[aria-pressed]').forEach(button => {
+            button.addEventListener('click', () => {
+                const isPressed = button.getAttribute('aria-pressed') === 'true';
+                button.setAttribute('aria-pressed', !isPressed);
+                const knob = button.querySelector('span');
+                
+                if (isPressed) {
+                    button.classList.remove('bg-primary');
+                    button.classList.add('bg-surface-variant');
+                    knob.classList.remove('right-1');
+                    knob.classList.add('left-1');
+                } else {
+                    button.classList.remove('bg-surface-variant');
+                    button.classList.add('bg-primary');
+                    knob.classList.remove('left-1');
+                    knob.classList.add('right-1');
+                }
+            });
+        });
+    </script>
+</body></html>
