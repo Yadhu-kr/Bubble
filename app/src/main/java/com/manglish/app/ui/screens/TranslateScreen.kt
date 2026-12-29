@@ -94,7 +94,9 @@ fun TranslateScreen(
         prefs.preserveChatPersonality,
         prefs.selectedProvider,
         prefs.customApiKey,
-        prefs.groqApiKey
+        prefs.groqApiKey,
+        prefs.geminiApiKeys,
+        prefs.groqApiKeys
     ) {
         val raw = inputText.trim()
         if (raw.isEmpty()) {
@@ -111,15 +113,11 @@ fun TranslateScreen(
             Provider.GROQ -> groqProvider
             Provider.GEMINI -> geminiProvider
         }
-        val activeKey = when (prefs.selectedProvider) {
-            Provider.GROQ -> prefs.groqApiKey.takeIf { it.isNotBlank() }
-            Provider.GEMINI -> prefs.customApiKey.takeIf { it.isNotBlank() }
-        }
         val engine = MultiTierConversionEngine(
             localEngine = localEngine,
             aiProvider = activeProvider,
             isNetworkOnlineProvider = { NetworkMonitor.isOnline(context) },
-            apiKeyProvider = { activeKey }
+            apiKeysProvider = { prefs.activeKeysForSelectedProvider() }
         )
         val useCase = ConvertTextUseCase(conversionEngine = engine)
         val result = useCase(

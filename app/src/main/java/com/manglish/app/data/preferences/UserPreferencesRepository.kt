@@ -54,6 +54,8 @@ data class UserPreferences(
     val preserveChatPersonality: Boolean = true,
     val customApiKey: String = "",
     val groqApiKey: String = "",
+    val geminiApiKeys: List<String> = emptyList(),
+    val groqApiKeys: List<String> = emptyList(),
     val selectedProvider: Provider = Provider.GEMINI,
     val autoHideOnHomeScreen: Boolean = true,
     val bubbleSizeDp: Int = 44,
@@ -69,7 +71,18 @@ data class UserPreferences(
     val enabledChatApps: Set<String> = DEFAULT_ENABLED_CHAT_APPS,
     val tuiTheme: TuiThemeMode = TuiThemeMode.OBSIDIAN_AMBER,
     val recentHistory: List<TranslationHistoryEntry> = emptyList()
-)
+) {
+    fun activeGeminiKeys(): List<String> =
+        (geminiApiKeys + listOf(customApiKey)).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
+    fun activeGroqKeys(): List<String> =
+        (groqApiKeys + listOf(groqApiKey)).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
+    fun activeKeysForSelectedProvider(): List<String> = when (selectedProvider) {
+        Provider.GROQ -> activeGroqKeys()
+        Provider.GEMINI -> activeGeminiKeys()
+    }
+}
 
 class UserPreferencesRepository(private val context: Context) {
 
@@ -85,6 +98,8 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_BUBBLE_SIZE = intPreferencesKey("bubble_size_dp")
         private val KEY_BUBBLE_OPACITY = floatPreferencesKey("bubble_opacity")
         private val KEY_GROQ_API_KEY = stringPreferencesKey("groq_api_key")
+        private val KEY_GEMINI_API_KEYS = stringPreferencesKey("gemini_api_keys_json")
+        private val KEY_GROQ_API_KEYS = stringPreferencesKey("groq_api_keys_json")
         private val KEY_SELECTED_PROVIDER = stringPreferencesKey("selected_provider")
 
         private val KEY_BUBBLE_DOCK_EDGE = stringPreferencesKey("bubble_dock_edge")
@@ -98,6 +113,27 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_ENABLED_CHAT_APPS = stringSetPreferencesKey("enabled_chat_apps")
         private val KEY_TUI_THEME = stringPreferencesKey("tui_theme_mode")
         private val KEY_RECENT_HISTORY = stringPreferencesKey("recent_history_json")
+
+        fun parseKeyList(json: String?): List<String> {
+            if (json.isNullOrBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val key = arr.optString(i, "").trim()
+                        if (key.isNotBlank()) add(key)
+                    }
+                }.distinct()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun serializeKeyList(keys: List<String>): String {
+            val arr = JSONArray()
+            keys.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+            return arr.toString()
+        }
 
         fun parseHistory(json: String?): List<TranslationHistoryEntry> {
             if (json.isNullOrBlank()) return emptyList()
@@ -170,11 +206,22 @@ class UserPreferencesRepository(private val context: Context) {
         } ?: TuiThemeMode.OBSIDIAN_AMBER
         cacheThemeSync(themeMode)
 
+        val legacyGeminiKey = preferences[KEY_CUSTOM_API_KEY] ?: ""
+        val legacyGroqKey = preferences[KEY_GROQ_API_KEY] ?: ""
+        val parsedGeminiKeys = parseKeyList(preferences[KEY_GEMINI_API_KEYS]).ifEmpty {
+            if (legacyGeminiKey.isNotBlank()) listOf(legacyGeminiKey.trim()) else emptyList()
+        }
+        val parsedGroqKeys = parseKeyList(preferences[KEY_GROQ_API_KEYS]).ifEmpty {
+            if (legacyGroqKey.isNotBlank()) listOf(legacyGroqKey.trim()) else emptyList()
+        }
+
         UserPreferences(
             isAiFallbackEnabled = preferences[KEY_AI_FALLBACK] ?: true,
             preserveChatPersonality = preferences[KEY_PRESERVE_PERSONALITY] ?: true,
-            customApiKey = preferences[KEY_CUSTOM_API_KEY] ?: "",
-            groqApiKey = preferences[KEY_GROQ_API_KEY] ?: "",
+            customApiKey = parsedGeminiKeys.firstOrNull() ?: legacyGeminiKey,
+            groqApiKey = parsedGroqKeys.firstOrNull() ?: legacyGroqKey,
+            geminiApiKeys = parsedGeminiKeys,
+            groqApiKeys = parsedGroqKeys,
             selectedProvider = provider,
             autoHideOnHomeScreen = preferences[KEY_AUTO_HIDE_HOME] ?: true,
             bubbleSizeDp = (preferences[KEY_BUBBLE_SIZE] ?: 44).coerceIn(32, 64),
@@ -202,11 +249,51 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setCustomApiKey(apiKey: String) {
-        context.dataStore.edit { it[KEY_CUSTOM_API_KEY] = apiKey.trim() }
+        val clean = apiKey.trim()
+        context.dataStore.edit { prefs ->
+            prefs[KEY_CUSTOM_API_KEY] = clean
+            val existing = parseKeyList(prefs[KEY_GEMINI_API_KEYS]).toMutableList()
+            if (clean.isBlank()) {
+                if (existing.isNotEmpty()) existing.removeAt(0)
+            } else if (existing.isEmpty()) {
+                existing.add(clean)
+            } else {
+                existing[0] = clean
+            }
+            prefs[KEY_GEMINI_API_KEYS] = serializeKeyList(existing)
+        }
     }
 
     suspend fun setGroqApiKey(apiKey: String) {
-        context.dataStore.edit { it[KEY_GROQ_API_KEY] = apiKey.trim() }
+        val clean = apiKey.trim()
+        context.dataStore.edit { prefs ->
+            prefs[KEY_GROQ_API_KEY] = clean
+            val existing = parseKeyList(prefs[KEY_GROQ_API_KEYS]).toMutableList()
+            if (clean.isBlank()) {
+                if (existing.isNotEmpty()) existing.removeAt(0)
+            } else if (existing.isEmpty()) {
+                existing.add(clean)
+            } else {
+                existing[0] = clean
+            }
+            prefs[KEY_GROQ_API_KEYS] = serializeKeyList(existing)
+        }
+    }
+
+    suspend fun setGeminiApiKeys(keys: List<String>) {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        context.dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_API_KEYS] = serializeKeyList(clean)
+            prefs[KEY_CUSTOM_API_KEY] = clean.firstOrNull().orEmpty()
+        }
+    }
+
+    suspend fun setGroqApiKeys(keys: List<String>) {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        context.dataStore.edit { prefs ->
+            prefs[KEY_GROQ_API_KEYS] = serializeKeyList(clean)
+            prefs[KEY_GROQ_API_KEY] = clean.firstOrNull().orEmpty()
+        }
     }
 
     suspend fun setSelectedProvider(provider: Provider) {

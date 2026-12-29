@@ -41,15 +41,11 @@ class ProcessTextActivity : ComponentActivity() {
                 com.manglish.app.data.preferences.Provider.GROQ -> com.manglish.app.ai.groq.GroqConversionProvider()
                 else -> GeminiConversionProvider()
             }
-            val activeApiKey = when (userPrefs.selectedProvider) {
-                com.manglish.app.data.preferences.Provider.GROQ -> userPrefs.groqApiKey
-                else -> userPrefs.customApiKey
-            }
             val multiTierEngine = MultiTierConversionEngine(
                 localEngine = localEngine,
                 aiProvider = activeAiProvider,
                 isNetworkOnlineProvider = { NetworkMonitor.isOnline(applicationContext) },
-                apiKeyProvider = { activeApiKey }
+                apiKeysProvider = { userPrefs.activeKeysForSelectedProvider() }
             )
 
             val useCase = ConvertTextUseCase(conversionEngine = multiTierEngine)

@@ -204,4 +204,136 @@ class MultiTierConversionEngineTest {
         )
         assertEquals(false, outcome.usedAi)
     }
+
+    @Test
+    fun `convert switches automatically to next api key on 429 rate limit`() = runBlocking {
+        val usedKeys = mutableListOf<String?>()
+        val rateLimitedProvider = object : AiConversionProvider {
+            override val providerName: String = "MultiKeyMock"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                usedKeys.add(apiKey)
+                return if (apiKey == "key-1") {
+                    ConversionResult.Failure(request.rawText, "Gemini API Error (429): quota exceeded")
+                } else {
+                    ConversionResult.Success("Evideya pokunne?", EngineTier.AI_GEMINI, 40L)
+                }
+            }
+        }
+
+        val engine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = rateLimitedProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("key-1", "key-2") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+
+        val res = engine.convert(ConversionRequest(rawText = "where are you going"))
+        assertTrue(res is ConversionResult.Success)
+        assertEquals("Evideya pokunne?", (res as ConversionResult.Success).outputText)
+        assertEquals(listOf("key-1", "key-2"), usedKeys)
+    }
+
+    @Test
+    fun `convert picks another api key at random when first key times out`() = runBlocking {
+        val usedKeys = mutableListOf<String?>()
+        val timeoutProvider = object : AiConversionProvider {
+            override val providerName: String = "TimeoutMock"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                usedKeys.add(apiKey)
+                return if (apiKey == "key-1") {
+                    ConversionResult.Failure(request.rawText, "Gemini Request Failed: SocketTimeoutException")
+                } else {
+                    ConversionResult.Success("Njan ippol varam", EngineTier.AI_GEMINI, 35L)
+                }
+            }
+        }
+
+        val engine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = timeoutProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("key-1", "key-2", "key-3") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool(random = kotlin.random.Random(1))
+        )
+
+        val res = engine.convert(ConversionRequest(rawText = "I am coming right now"))
+        assertTrue(res is ConversionResult.Success)
+        assertEquals("Njan ippol varam", (res as ConversionResult.Success).outputText)
+        assertEquals(2, usedKeys.size)
+        assertEquals("key-1", usedKeys[0])
+        assertTrue(usedKeys[1] == "key-2" || usedKeys[1] == "key-3")
+    }
+
+    @Test
+    fun `convertBatchWithStatus rotates on 429 and retries random backup key on timeout`() = runBlocking {
+        val seenKeys429 = mutableListOf<String?>()
+        val batch429Provider = object : AiConversionProvider {
+            override val providerName: String = "Batch429Mock"
+            override var lastError: String? = null
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                return ConversionResult.Failure(request.rawText, "unused")
+            }
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ): List<String> {
+                seenKeys429.add(apiKey)
+                return if (apiKey == "k1") {
+                    lastError = "Groq API Error (429): rate limit"
+                    emptyList()
+                } else {
+                    messages.map { "EN:$it" }
+                }
+            }
+        }
+
+        val engine429 = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = batch429Provider,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("k1", "k2") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+        val out429 = engine429.convertBatchWithStatus(listOf("athum todayy"))
+        assertTrue(out429.usedAi)
+        assertEquals(listOf("EN:athum todayy"), out429.translations)
+        assertEquals(listOf("k1", "k2"), seenKeys429)
+
+        val seenKeysTimeout = mutableListOf<String?>()
+        val batchTimeoutProvider = object : AiConversionProvider {
+            override val providerName: String = "BatchTimeoutMock"
+            override var lastError: String? = null
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                return ConversionResult.Failure(request.rawText, "unused")
+            }
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ): List<String> {
+                seenKeysTimeout.add(apiKey)
+                return if (apiKey == "t1") {
+                    lastError = "timed out"
+                    emptyList()
+                } else {
+                    messages.map { "EN:$it" }
+                }
+            }
+        }
+
+        val engineTimeout = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = batchTimeoutProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("t1", "t2", "t3") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool(random = kotlin.random.Random(3))
+        )
+        val outTimeout = engineTimeout.convertBatchWithStatus(listOf("athum todayy"))
+        assertTrue(outTimeout.usedAi)
+        assertEquals(2, seenKeysTimeout.size)
+        assertEquals("t1", seenKeysTimeout[0])
+        assertTrue(seenKeysTimeout[1] == "t2" || seenKeysTimeout[1] == "t3")
+    }
 }

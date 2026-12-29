@@ -85,8 +85,14 @@ fun SettingsScreen(
 
     val engineSummary = when {
         !prefs.isAiFallbackEnabled -> "OFFLINE"
-        prefs.selectedProvider == Provider.GROQ -> "GROQ"
-        else -> "GEMINI"
+        prefs.selectedProvider == Provider.GROQ -> {
+            val count = prefs.activeGroqKeys().size
+            if (count > 1) "GROQ · $count KEYS" else "GROQ"
+        }
+        else -> {
+            val count = prefs.activeGeminiKeys().size
+            if (count > 1) "GEMINI · $count KEYS" else "GEMINI"
+        }
     }
     val layoutSummary = "${prefs.bubbleDockEdge.name} ${(prefs.bubbleYPercent * 100).toInt()}%"
 
@@ -372,8 +378,16 @@ fun AiEngineScreen(
         else -> EngineChoice.GEMINI
     }
 
-    var geminiDraft by remember(prefs.customApiKey) { mutableStateOf(prefs.customApiKey) }
-    var groqDraft by remember(prefs.groqApiKey) { mutableStateOf(prefs.groqApiKey) }
+    var geminiDrafts by remember(prefs.geminiApiKeys, prefs.customApiKey) {
+        val loaded = prefs.activeGeminiKeys()
+        mutableStateOf(if (loaded.isEmpty()) listOf("") else loaded)
+    }
+    var groqDrafts by remember(prefs.groqApiKeys, prefs.groqApiKey) {
+        val loaded = prefs.activeGroqKeys()
+        mutableStateOf(if (loaded.isEmpty()) listOf("") else loaded)
+    }
+    var geminiKeyStatuses by remember { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
+    var groqKeyStatuses by remember { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
     var showKey by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
@@ -422,62 +436,146 @@ fun AiEngineScreen(
             if (selectedChoice != EngineChoice.OFFLINE) {
                 item(key = "api_key") {
                     val isGroq = selectedChoice == EngineChoice.GROQ
-                    val activeKey = if (isGroq) groqDraft else geminiDraft
+                    val activeDrafts = if (isGroq) groqDrafts else geminiDrafts
+                    val activeStatuses = if (isGroq) groqKeyStatuses else geminiKeyStatuses
+                    val savedCount = activeDrafts.count { it.isNotBlank() }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        MatrixSectionLabel(text = if (isGroq) "GROQ API KEY" else "GEMINI API KEY")
-
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 52.dp)
-                                .border(1.dp, p.borderStrong, RoundedCornerShape(2.dp))
-                                .background(p.surface, RoundedCornerShape(2.dp))
-                                .padding(start = 12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.weight(1f)) {
-                                if (activeKey.isEmpty()) {
+                            MatrixSectionLabel(
+                                text = if (isGroq) "GROQ API KEYS ($savedCount)" else "GEMINI API KEYS ($savedCount)"
+                            )
+                            Text(
+                                text = if (showKey) "HIDE ALL" else "SHOW ALL",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                color = p.inkMuted,
+                                modifier = Modifier
+                                    .clickable { showKey = !showKey }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        activeDrafts.forEachIndexed { index, keyValue ->
+                            val keyOk = activeStatuses[index]
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (index == 0) "KEY #1 · PRIMARY" else "KEY #${index + 1}",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.inkMuted
+                                        )
+                                        if (keyOk != null) {
+                                            Text(
+                                                text = if (keyOk) "OK" else "ERR",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (keyOk) p.ok else p.err
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = if (isGroq) "gsk_..." else "AIza...",
+                                        text = if (activeDrafts.size > 1) "REMOVE" else "CLEAR",
                                         fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.sp,
-                                        color = p.inkMuted
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (activeDrafts.size > 1) p.err else p.inkMuted,
+                                        modifier = Modifier
+                                            .clickable(enabled = !isTesting) {
+                                                testStatus = null
+                                                val updated = activeDrafts.toMutableList().apply {
+                                                    if (size > 1) removeAt(index) else this[0] = ""
+                                                }
+                                                if (isGroq) {
+                                                    groqDrafts = updated
+                                                    groqKeyStatuses = emptyMap()
+                                                } else {
+                                                    geminiDrafts = updated
+                                                    geminiKeyStatuses = emptyMap()
+                                                }
+                                            }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
                                     )
                                 }
-                                BasicTextField(
-                                    value = activeKey,
-                                    onValueChange = {
-                                        testStatus = null
-                                        if (isGroq) groqDraft = it else geminiDraft = it
-                                    },
-                                    singleLine = true,
-                                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                                    textStyle = TextStyle(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.sp,
-                                        color = p.ink
-                                    ),
-                                    cursorBrush = SolidColor(p.ink),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                    .clickable { showKey = !showKey }
-                                    .padding(horizontal = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = if (showKey) "HIDE" else "SHOW",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp,
-                                    color = p.inkMuted
-                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 50.dp)
+                                        .border(1.dp, p.borderStrong, RoundedCornerShape(2.dp))
+                                        .background(p.surface, RoundedCornerShape(2.dp))
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (keyValue.isEmpty()) {
+                                            Text(
+                                                text = if (isGroq) "gsk_..." else "AIza...",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.sp,
+                                                color = p.inkMuted
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = keyValue,
+                                            onValueChange = { newVal ->
+                                                testStatus = null
+                                                val updated = activeDrafts.toMutableList().apply {
+                                                    this[index] = newVal
+                                                }
+                                                if (isGroq) {
+                                                    groqDrafts = updated
+                                                    groqKeyStatuses = groqKeyStatuses - index
+                                                } else {
+                                                    geminiDrafts = updated
+                                                    geminiKeyStatuses = geminiKeyStatuses - index
+                                                }
+                                            },
+                                            singleLine = true,
+                                            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                            textStyle = TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.sp,
+                                                color = p.ink
+                                            ),
+                                            cursorBrush = SolidColor(p.ink),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
                             }
                         }
+
+                        MatrixActionButton(
+                            label = "+ ADD ANOTHER API KEY",
+                            primary = false,
+                            enabled = !isTesting,
+                            onClick = {
+                                testStatus = null
+                                if (isGroq) {
+                                    groqDrafts = groqDrafts + ""
+                                } else {
+                                    geminiDrafts = geminiDrafts + ""
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -489,30 +587,54 @@ fun AiEngineScreen(
                                 primary = true,
                                 enabled = !isTesting,
                                 onClick = {
-                                    val trimmed = activeKey.trim()
+                                    val cleaned = activeDrafts.map { it.trim() }.filter { it.isNotBlank() }.distinct()
                                     scope.launch {
-                                        if (isGroq) preferencesRepository.setGroqApiKey(trimmed)
-                                        else preferencesRepository.setCustomApiKey(trimmed)
+                                        if (isGroq) {
+                                            preferencesRepository.setGroqApiKeys(cleaned)
+                                            groqDrafts = if (cleaned.isEmpty()) listOf("") else cleaned
+                                        } else {
+                                            preferencesRepository.setGeminiApiKeys(cleaned)
+                                            geminiDrafts = if (cleaned.isEmpty()) listOf("") else cleaned
+                                        }
 
-                                        if (trimmed.isBlank()) {
+                                        if (cleaned.isEmpty()) {
                                             testOk = false
-                                            testStatus = "Enter an API key first."
+                                            testStatus = "Enter at least one API key first."
                                             return@launch
                                         }
                                         isTesting = true
                                         testStatus = null
-                                        val result = if (isGroq) {
-                                            groqProvider.testApiKey(trimmed)
-                                        } else {
-                                            geminiProvider.testApiKey(trimmed)
+                                        val statuses = mutableMapOf<Int, Boolean>()
+                                        var okCount = 0
+                                        var lastMsg: String? = null
+                                        for (i in cleaned.indices) {
+                                            val result = if (isGroq) {
+                                                groqProvider.testApiKey(cleaned[i])
+                                            } else {
+                                                geminiProvider.testApiKey(cleaned[i])
+                                            }
+                                            if (result.isSuccess) {
+                                                okCount++
+                                                statuses[i] = true
+                                                lastMsg = result.getOrNull()
+                                            } else {
+                                                statuses[i] = false
+                                                if (lastMsg == null) {
+                                                    lastMsg = result.exceptionOrNull()?.message ?: "connection failed"
+                                                }
+                                            }
                                         }
+                                        if (isGroq) groqKeyStatuses = statuses else geminiKeyStatuses = statuses
                                         isTesting = false
-                                        if (result.isSuccess) {
+                                        if (okCount == cleaned.size) {
                                             testOk = true
-                                            testStatus = "Connected: ${result.getOrNull()}"
+                                            testStatus = "$okCount/${cleaned.size} keys connected${if (!lastMsg.isNullOrBlank()) " ($lastMsg)" else ""}"
+                                        } else if (okCount > 0) {
+                                            testOk = true
+                                            testStatus = "$okCount/${cleaned.size} keys connected · check ERR slots"
                                         } else {
                                             testOk = false
-                                            testStatus = "Error: ${result.exceptionOrNull()?.message ?: "connection failed"}"
+                                            testStatus = "Error: ${lastMsg ?: "connection failed"}"
                                         }
                                     }
                                 },
@@ -538,7 +660,7 @@ fun AiEngineScreen(
                         }
 
                         Text(
-                            text = "Stored only on this device in Android DataStore. Never sent anywhere except the provider you select.",
+                            text = "Add multiple keys for automatic failover when a key hits its limit. If a request times out, Bubble retries another key at random. Keys stay strictly on this device.",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,

@@ -110,7 +110,7 @@ class FloatingBubbleService : Service() {
         private const val NOTIF_ID = 101
         private const val LONG_PRESS_MS = 420L
         private const val MAX_CACHE_SIZE = 100
-        private const val BATCH_AI_TIMEOUT_MS = 20000L
+        private const val BATCH_AI_TIMEOUT_MS = 26000L
 
         private val EASE_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
         private val EASE_OUT_EXPO = PathInterpolator(0.16f, 1f, 0.3f, 1f)
@@ -275,19 +275,16 @@ class FloatingBubbleService : Service() {
         }
     }
 
-    private fun getActiveApiKey(): String? {
-        if (!cachedPrefs.isAiFallbackEnabled) return null
-        return when (cachedPrefs.selectedProvider) {
-            Provider.GROQ -> cachedPrefs.groqApiKey.takeIf { it.isNotBlank() }
-            Provider.GEMINI -> cachedPrefs.customApiKey.takeIf { it.isNotBlank() }
-        }
+    private fun getActiveApiKeys(): List<String> {
+        if (!cachedPrefs.isAiFallbackEnabled) return emptyList()
+        return cachedPrefs.activeKeysForSelectedProvider()
     }
 
     private fun buildEngine(): MultiTierConversionEngine = MultiTierConversionEngine(
         localEngine = localEngine,
         aiProvider = getActiveAiProvider(),
         isNetworkOnlineProvider = { NetworkMonitor.isOnline(applicationContext) },
-        apiKeyProvider = { getActiveApiKey() }
+        apiKeysProvider = { getActiveApiKeys() }
     )
 
     private fun summarizeAiError(raw: String?): String {
@@ -905,9 +902,11 @@ class FloatingBubbleService : Service() {
                         showPill(localRes.outputText)
                     }
 
-                    if (cachedPrefs.isAiFallbackEnabled && getActiveApiKey() != null) {
+                    val activeKeys = getActiveApiKeys()
+                    if (cachedPrefs.isAiFallbackEnabled && activeKeys.isNotEmpty()) {
                         delay(260)
-                        val aiRes = withTimeoutOrNull(6000L) {
+                        val outerTimeout = if (activeKeys.size > 1) 14000L else 6000L
+                        val aiRes = withTimeoutOrNull(outerTimeout) {
                             buildEngine().convert(
                                 ConversionRequest(
                                     rawText = raw,
@@ -1168,14 +1167,15 @@ class FloatingBubbleService : Service() {
             return
         }
 
-        if (!cachedPrefs.isAiFallbackEnabled || getActiveApiKey() == null || !NetworkMonitor.isOnline(applicationContext)) {
+        val activeKeys = getActiveApiKeys()
+        if (!cachedPrefs.isAiFallbackEnabled || activeKeys.isEmpty() || !NetworkMonitor.isOnline(applicationContext)) {
             val local = translateLocallyInstant(sel.text, dir)
             selectedOverlayTransTv?.text = local
             selectedOverlayTransTv?.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             selectedOverlayTransTv?.setTextColor(p.ink)
             selectedOverlayMetaTv?.text = when {
                 !cachedPrefs.isAiFallbackEnabled -> "AI disabled · offline"
-                getActiveApiKey() == null -> "Add AI key in Settings"
+                activeKeys.isEmpty() -> "Add AI key in Settings"
                 else -> "Offline"
             }
             selectedOverlayCopyText = local
@@ -1189,7 +1189,8 @@ class FloatingBubbleService : Service() {
 
         selectedTranslationJob?.cancel()
         selectedTranslationJob = serviceScope.launch {
-            val res = withTimeoutOrNull(7500L) {
+            val outerTimeout = if (activeKeys.size > 1) 14500L else 7500L
+            val res = withTimeoutOrNull(outerTimeout) {
                 buildEngine().convert(
                     ConversionRequest(
                         rawText = sel.text,
@@ -1289,8 +1290,9 @@ class FloatingBubbleService : Service() {
                 lastHandledClipboardText = rawClip
 
                 val clipDir = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                val outerTimeout = if (getActiveApiKeys().size > 1) 13000L else 6000L
                 serviceScope.launch {
-                    val result = withTimeoutOrNull(6000L) {
+                    val result = withTimeoutOrNull(outerTimeout) {
                         buildEngine().convert(
                             ConversionRequest(
                                 rawText = cleaned,
@@ -1544,7 +1546,7 @@ class FloatingBubbleService : Service() {
                 finalTranslations = initialDisplay
             } else {
                 val aiEnabled = cachedPrefs.isAiFallbackEnabled
-                val hasKey = getActiveApiKey() != null
+                val hasKey = getActiveApiKeys().isNotEmpty()
                 val isOnline = NetworkMonitor.isOnline(applicationContext)
                 if (!aiEnabled || !hasKey || !isOnline) {
                     statusTv.text = when {
@@ -2160,7 +2162,7 @@ class FloatingBubbleService : Service() {
             }
 
             val aiEnabled = cachedPrefs.isAiFallbackEnabled
-            val hasKey = getActiveApiKey() != null
+            val hasKey = getActiveApiKeys().isNotEmpty()
             val isOnline = NetworkMonitor.isOnline(applicationContext)
             if (!aiEnabled || !hasKey || !isOnline) {
                 logoView.setLoading(false)
