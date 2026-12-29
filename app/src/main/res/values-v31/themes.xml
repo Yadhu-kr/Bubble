@@ -1,0 +1,9 @@
+<resources>
+    <!-- API 31+ splash screen matching Espresso Matrix base -->
+    <style name="Theme.Manglish" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#140E0E</item>
+        <item name="android:windowSplashScreenBackground">#140E0E</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenAnimationDuration">350</item>
+    </style>
+</resources>

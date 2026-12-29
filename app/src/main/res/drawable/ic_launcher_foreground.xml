@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Secondary interlocking droplet (lower-right, warm burnished amber) -->
+    <path android:pathData="M46,59 A18,18 0 0,1 82,59 L82,72 A5,5 0 0,1 77,77 L64,77 A18,18 0 0,1 46,59 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="46"
+                android:startY="41"
+                android:endX="82"
+                android:endY="77">
+                <item android:offset="0.0" android:color="#E6B36A" />
+                <item android:offset="1.0" android:color="#C48441" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Primary interlocking droplet (upper-left, warm bone parchment) -->
+    <path android:pathData="M26,49 A18,18 0 0,1 62,49 A18,18 0 0,1 44,67 L31,67 A5,5 0 0,1 26,62 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="26"
+                android:startY="31"
+                android:endX="62"
+                android:endY="67">
+                <item android:offset="0.0" android:color="#F7F1E8" />
+                <item android:offset="1.0" android:color="#DDD0C0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Exact geometric Venn intersection lens (smoked espresso bridge) -->
+    <path android:pathData="M60.31,41.38 A18,18 0 0,1 47.69,66.62 A18,18 0 0,1 60.31,41.38 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="48"
+                android:startY="42"
+                android:endX="60"
+                android:endY="66">
+                <item android:offset="0.0" android:color="#3D2B24" />
+                <item android:offset="1.0" android:color="#241815" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

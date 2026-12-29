@@ -59,11 +59,17 @@ class MultiTierConversionEngine(
         return localResult
     }
 
-    suspend fun convertBatch(
+    data class BatchConversionOutcome(
+        val translations: List<String>,
+        val usedAi: Boolean,
+        val errorMessage: String? = null
+    )
+
+    suspend fun convertBatchWithStatus(
         messages: List<String>,
         direction: com.manglish.app.domain.model.TranslationDirection = com.manglish.app.domain.model.TranslationDirection.AUTO
-    ): List<String> {
-        if (messages.isEmpty()) return emptyList()
+    ): BatchConversionOutcome {
+        if (messages.isEmpty()) return BatchConversionOutcome(emptyList(), usedAi = false)
 
         val apiKey = apiKeyProvider()
         val isNetworkOnline = isNetworkOnlineProvider()
@@ -72,19 +78,40 @@ class MultiTierConversionEngine(
                 !apiKey.isNullOrBlank() &&
                 isNetworkOnline
 
+        var failureReason: String? = null
         if (shouldAttemptAi) {
             try {
                 val batchResult = aiProvider.convertBatch(messages, direction, apiKey)
-                if (batchResult.isNotEmpty() && batchResult.size == messages.size) {
-                    return batchResult
+                if (batchResult.size == messages.size && batchResult.all { it.isNotBlank() }) {
+                    val substantialIndices = messages.indices.filter { messages[it].trim().length > 3 }
+                    val anySubstantialTranslated = substantialIndices.isEmpty() || substantialIndices.any { idx ->
+                        !batchResult[idx].trim().equals(messages[idx].trim(), ignoreCase = true)
+                    }
+                    if (anySubstantialTranslated) {
+                        return BatchConversionOutcome(batchResult, usedAi = true)
+                    } else {
+                        failureReason = "AI returned unchanged text"
+                    }
+                } else {
+                    failureReason = aiProvider.lastError ?: "AI returned empty batch"
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                failureReason = e.localizedMessage ?: e.javaClass.simpleName
+            }
         }
 
         // Fallback: Local engine for each message
-        return messages.map { msg ->
+        val localList = messages.map { msg ->
             val local = localEngine.convert(ConversionRequest(rawText = msg, direction = direction))
             if (local is ConversionResult.Success) local.outputText else msg
         }
+        return BatchConversionOutcome(localList, usedAi = false, errorMessage = failureReason)
+    }
+
+    suspend fun convertBatch(
+        messages: List<String>,
+        direction: com.manglish.app.domain.model.TranslationDirection = com.manglish.app.domain.model.TranslationDirection.AUTO
+    ): List<String> {
+        return convertBatchWithStatus(messages, direction).translations
     }
 }

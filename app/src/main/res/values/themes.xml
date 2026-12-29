@@ -1,7 +1,7 @@
 <resources>
     <!-- Base application theme for Jetpack Compose -->
     <style name="Theme.Manglish" parent="android:Theme.Material.NoActionBar">
-        <!-- Edge-to-edge handles status and navigation bars dynamically -->
+        <item name="android:windowBackground">#140E0E</item>
     </style>
 
     <!-- Translucent/Invisible theme for ProcessTextActivity -->

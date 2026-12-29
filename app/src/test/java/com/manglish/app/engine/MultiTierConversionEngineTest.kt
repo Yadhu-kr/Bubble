@@ -128,4 +128,80 @@ class MultiTierConversionEngineTest {
         assertEquals("sughamaano", results[0])
         assertEquals("evideya", results[1])
     }
+
+    @Test
+    fun `convertBatchWithStatus accurately distinguishes AI success vs local fallback`() = runBlocking {
+        val emptyAiProvider = object : AiConversionProvider {
+            override val providerName: String = "EmptyBatchProvider"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                return ConversionResult.Failure(request.rawText, "timeout")
+            }
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ): List<String> = emptyList()
+        }
+
+        val fallbackEngine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = emptyAiProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeyProvider = { "key123" }
+        )
+
+        val fallbackOutcome = fallbackEngine.convertBatchWithStatus(listOf("how are you"))
+        assertEquals(false, fallbackOutcome.usedAi)
+        assertEquals(listOf("sughamaano"), fallbackOutcome.translations)
+
+        val workingAiProvider = object : AiConversionProvider {
+            override val providerName: String = "WorkingBatchProvider"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                return ConversionResult.Success("ok", EngineTier.AI_GEMINI, 10L)
+            }
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ): List<String> = messages.map { "MG:$it" }
+        }
+
+        val aiEngine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = workingAiProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeyProvider = { "key123" }
+        )
+
+        val aiOutcome = aiEngine.convertBatchWithStatus(listOf("share the pitch deck"))
+        assertEquals(true, aiOutcome.usedAi)
+        assertEquals(listOf("MG:share the pitch deck"), aiOutcome.translations)
+    }
+
+    @Test
+    fun `convertBatchWithStatus rejects verbatim echo batch as non-AI fallback`() = runBlocking {
+        val echoingAiProvider = object : AiConversionProvider {
+            override val providerName: String = "EchoBatchProvider"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                return ConversionResult.Success(request.rawText, EngineTier.AI_GEMINI, 10L)
+            }
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ): List<String> = messages // echoes inputs unchanged!
+        }
+
+        val engine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = echoingAiProvider,
+            isNetworkOnlineProvider = { true },
+            apiKeyProvider = { "key123" }
+        )
+
+        val outcome = engine.convertBatchWithStatus(
+            listOf("Ok", "share the final pitch deck with febin as well")
+        )
+        assertEquals(false, outcome.usedAi)
+    }
 }

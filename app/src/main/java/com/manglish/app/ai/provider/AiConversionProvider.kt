@@ -6,6 +6,8 @@ import com.manglish.app.domain.model.TranslationDirection
 
 interface AiConversionProvider {
     val providerName: String
+    val lastError: String?
+        get() = null
     suspend fun convert(request: ConversionRequest, apiKey: String? = null): ConversionResult
 
     suspend fun convertBatch(

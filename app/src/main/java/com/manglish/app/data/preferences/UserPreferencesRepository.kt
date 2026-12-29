@@ -8,11 +8,46 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "manglish_preferences")
+
+enum class Provider {
+    GEMINI,
+    GROQ
+}
+
+enum class BubbleDockEdge {
+    LEFT,
+    RIGHT,
+    FREE
+}
+
+enum class TuiThemeMode {
+    OBSIDIAN_AMBER,
+    PAPER_INK
+}
+
+data class TranslationHistoryEntry(
+    val source: String,
+    val target: String,
+    val tier: String,
+    val timestampMs: Long
+)
+
+val DEFAULT_ENABLED_CHAT_APPS: Set<String> = setOf(
+    "whatsapp",
+    "instagram",
+    "telegram",
+    "messenger",
+    "signal",
+    "messages"
+)
 
 data class UserPreferences(
     val isAiFallbackEnabled: Boolean = true,
@@ -21,18 +56,28 @@ data class UserPreferences(
     val groqApiKey: String = "",
     val selectedProvider: Provider = Provider.GEMINI,
     val autoHideOnHomeScreen: Boolean = true,
-    val bubbleSizeDp: Int = 40,
-    val bubbleOpacity: Float = 0.85f
+    val bubbleSizeDp: Int = 44,
+    val bubbleOpacity: Float = 0.90f,
+    val bubbleDockEdge: BubbleDockEdge = BubbleDockEdge.RIGHT,
+    val bubbleYPercent: Float = 0.45f,
+    val bubbleXPercent: Float = 1.0f,
+    val snapToEdge: Boolean = true,
+    val chatOnlyMode: Boolean = true,
+    val oneTapAutoEdit: Boolean = true,
+    val smartTypingPillEnabled: Boolean = true,
+    val clipboardSnifferEnabled: Boolean = true,
+    val enabledChatApps: Set<String> = DEFAULT_ENABLED_CHAT_APPS,
+    val tuiTheme: TuiThemeMode = TuiThemeMode.OBSIDIAN_AMBER,
+    val recentHistory: List<TranslationHistoryEntry> = emptyList()
 )
-
-enum class Provider {
-    GEMINI,
-    GROQ
-}
 
 class UserPreferencesRepository(private val context: Context) {
 
     companion object {
+        private const val MAX_HISTORY_ENTRIES = 25
+        private const val SYNC_PREFS_NAME = "bubble_sync_prefs"
+        private const val SYNC_KEY_THEME = "tui_theme_mode"
+
         private val KEY_AI_FALLBACK = booleanPreferencesKey("ai_fallback_enabled")
         private val KEY_PRESERVE_PERSONALITY = booleanPreferencesKey("preserve_chat_personality")
         private val KEY_CUSTOM_API_KEY = stringPreferencesKey("custom_api_key")
@@ -41,66 +86,208 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_BUBBLE_OPACITY = floatPreferencesKey("bubble_opacity")
         private val KEY_GROQ_API_KEY = stringPreferencesKey("groq_api_key")
         private val KEY_SELECTED_PROVIDER = stringPreferencesKey("selected_provider")
+
+        private val KEY_BUBBLE_DOCK_EDGE = stringPreferencesKey("bubble_dock_edge")
+        private val KEY_BUBBLE_Y_PERCENT = floatPreferencesKey("bubble_y_percent")
+        private val KEY_BUBBLE_X_PERCENT = floatPreferencesKey("bubble_x_percent")
+        private val KEY_SNAP_TO_EDGE = booleanPreferencesKey("snap_to_edge")
+        private val KEY_CHAT_ONLY_MODE = booleanPreferencesKey("chat_only_mode")
+        private val KEY_ONE_TAP_AUTO_EDIT = booleanPreferencesKey("one_tap_auto_edit")
+        private val KEY_SMART_TYPING_PILL = booleanPreferencesKey("smart_typing_pill_enabled")
+        private val KEY_CLIPBOARD_SNIFFER = booleanPreferencesKey("clipboard_sniffer_enabled")
+        private val KEY_ENABLED_CHAT_APPS = stringSetPreferencesKey("enabled_chat_apps")
+        private val KEY_TUI_THEME = stringPreferencesKey("tui_theme_mode")
+        private val KEY_RECENT_HISTORY = stringPreferencesKey("recent_history_json")
+
+        fun parseHistory(json: String?): List<TranslationHistoryEntry> {
+            if (json.isNullOrBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                val out = ArrayList<TranslationHistoryEntry>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val source = obj.optString("s", "")
+                    val target = obj.optString("t", "")
+                    if (source.isNotBlank() && target.isNotBlank()) {
+                        out.add(
+                            TranslationHistoryEntry(
+                                source = source,
+                                target = target,
+                                tier = obj.optString("r", "LOCAL"),
+                                timestampMs = obj.optLong("ts", 0L)
+                            )
+                        )
+                    }
+                }
+                out
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun serializeHistory(entries: List<TranslationHistoryEntry>): String {
+            val arr = JSONArray()
+            entries.take(MAX_HISTORY_ENTRIES).forEach { entry ->
+                arr.put(
+                    JSONObject().apply {
+                        put("s", entry.source)
+                        put("t", entry.target)
+                        put("r", entry.tier)
+                        put("ts", entry.timestampMs)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+    }
+
+    private val syncPrefs by lazy {
+        context.applicationContext.getSharedPreferences(SYNC_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    fun getCachedThemeSync(): TuiThemeMode {
+        val raw = syncPrefs.getString(SYNC_KEY_THEME, null) ?: return TuiThemeMode.OBSIDIAN_AMBER
+        return runCatching { TuiThemeMode.valueOf(raw) }.getOrDefault(TuiThemeMode.OBSIDIAN_AMBER)
+    }
+
+    private fun cacheThemeSync(mode: TuiThemeMode) {
+        if (syncPrefs.getString(SYNC_KEY_THEME, null) != mode.name) {
+            syncPrefs.edit().putString(SYNC_KEY_THEME, mode.name).apply()
+        }
     }
 
     val userPreferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { preferences ->
+        val provider = preferences[KEY_SELECTED_PROVIDER]?.let { raw ->
+            runCatching { Provider.valueOf(raw) }.getOrDefault(Provider.GEMINI)
+        } ?: Provider.GEMINI
+
+        val dockEdge = preferences[KEY_BUBBLE_DOCK_EDGE]?.let { raw ->
+            runCatching { BubbleDockEdge.valueOf(raw) }.getOrDefault(BubbleDockEdge.RIGHT)
+        } ?: BubbleDockEdge.RIGHT
+
+        val themeMode = preferences[KEY_TUI_THEME]?.let { raw ->
+            runCatching { TuiThemeMode.valueOf(raw) }.getOrDefault(TuiThemeMode.OBSIDIAN_AMBER)
+        } ?: TuiThemeMode.OBSIDIAN_AMBER
+        cacheThemeSync(themeMode)
+
         UserPreferences(
             isAiFallbackEnabled = preferences[KEY_AI_FALLBACK] ?: true,
             preserveChatPersonality = preferences[KEY_PRESERVE_PERSONALITY] ?: true,
             customApiKey = preferences[KEY_CUSTOM_API_KEY] ?: "",
             groqApiKey = preferences[KEY_GROQ_API_KEY] ?: "",
-            selectedProvider = preferences[KEY_SELECTED_PROVIDER]?.let { Provider.valueOf(it) } ?: Provider.GEMINI,
+            selectedProvider = provider,
             autoHideOnHomeScreen = preferences[KEY_AUTO_HIDE_HOME] ?: true,
-            bubbleSizeDp = preferences[KEY_BUBBLE_SIZE] ?: 40,
-            bubbleOpacity = preferences[KEY_BUBBLE_OPACITY] ?: 0.85f
+            bubbleSizeDp = (preferences[KEY_BUBBLE_SIZE] ?: 44).coerceIn(32, 64),
+            bubbleOpacity = (preferences[KEY_BUBBLE_OPACITY] ?: 0.90f).coerceIn(0.20f, 1.0f),
+            bubbleDockEdge = dockEdge,
+            bubbleYPercent = (preferences[KEY_BUBBLE_Y_PERCENT] ?: 0.45f).coerceIn(0.10f, 0.85f),
+            bubbleXPercent = (preferences[KEY_BUBBLE_X_PERCENT] ?: 1.0f).coerceIn(0.0f, 1.0f),
+            snapToEdge = preferences[KEY_SNAP_TO_EDGE] ?: true,
+            chatOnlyMode = preferences[KEY_CHAT_ONLY_MODE] ?: true,
+            oneTapAutoEdit = preferences[KEY_ONE_TAP_AUTO_EDIT] ?: true,
+            smartTypingPillEnabled = preferences[KEY_SMART_TYPING_PILL] ?: true,
+            clipboardSnifferEnabled = preferences[KEY_CLIPBOARD_SNIFFER] ?: true,
+            enabledChatApps = preferences[KEY_ENABLED_CHAT_APPS] ?: DEFAULT_ENABLED_CHAT_APPS,
+            tuiTheme = themeMode,
+            recentHistory = parseHistory(preferences[KEY_RECENT_HISTORY])
         )
     }
 
     suspend fun setAiFallbackEnabled(enabled: Boolean) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_AI_FALLBACK] = enabled
-        }
+        context.dataStore.edit { it[KEY_AI_FALLBACK] = enabled }
     }
 
     suspend fun setPreserveChatPersonality(preserve: Boolean) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_PRESERVE_PERSONALITY] = preserve
-        }
+        context.dataStore.edit { it[KEY_PRESERVE_PERSONALITY] = preserve }
     }
 
     suspend fun setCustomApiKey(apiKey: String) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_CUSTOM_API_KEY] = apiKey.trim()
-        }
+        context.dataStore.edit { it[KEY_CUSTOM_API_KEY] = apiKey.trim() }
     }
 
     suspend fun setGroqApiKey(apiKey: String) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_GROQ_API_KEY] = apiKey.trim()
-        }
+        context.dataStore.edit { it[KEY_GROQ_API_KEY] = apiKey.trim() }
     }
 
     suspend fun setSelectedProvider(provider: Provider) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_SELECTED_PROVIDER] = provider.name
-        }
+        context.dataStore.edit { it[KEY_SELECTED_PROVIDER] = provider.name }
     }
 
     suspend fun setAutoHideOnHomeScreen(autoHide: Boolean) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_AUTO_HIDE_HOME] = autoHide
-        }
+        context.dataStore.edit { it[KEY_AUTO_HIDE_HOME] = autoHide }
     }
 
     suspend fun setBubbleSizeDp(sizeDp: Int) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_BUBBLE_SIZE] = sizeDp.coerceIn(28, 72)
-        }
+        context.dataStore.edit { it[KEY_BUBBLE_SIZE] = sizeDp.coerceIn(32, 64) }
     }
 
     suspend fun setBubbleOpacity(opacity: Float) {
-        context.dataStore.edit { preferences ->
-            preferences[KEY_BUBBLE_OPACITY] = opacity.coerceIn(0.15f, 1.0f)
+        context.dataStore.edit { it[KEY_BUBBLE_OPACITY] = opacity.coerceIn(0.20f, 1.0f) }
+    }
+
+    suspend fun setBubblePosition(
+        edge: BubbleDockEdge,
+        yPercent: Float,
+        xPercent: Float = if (edge == BubbleDockEdge.LEFT) 0f else 1f
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_BUBBLE_DOCK_EDGE] = edge.name
+            prefs[KEY_BUBBLE_Y_PERCENT] = yPercent.coerceIn(0.10f, 0.85f)
+            prefs[KEY_BUBBLE_X_PERCENT] = xPercent.coerceIn(0.0f, 1.0f)
         }
+    }
+
+    suspend fun setSnapToEdge(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_SNAP_TO_EDGE] = enabled }
+    }
+
+    suspend fun setChatOnlyMode(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_CHAT_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setOneTapAutoEdit(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_ONE_TAP_AUTO_EDIT] = enabled }
+    }
+
+    suspend fun setSmartTypingPillEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_SMART_TYPING_PILL] = enabled }
+    }
+
+    suspend fun setClipboardSnifferEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_CLIPBOARD_SNIFFER] = enabled }
+    }
+
+    suspend fun setEnabledChatApps(apps: Set<String>) {
+        context.dataStore.edit { it[KEY_ENABLED_CHAT_APPS] = apps }
+    }
+
+    suspend fun setTuiTheme(mode: TuiThemeMode) {
+        cacheThemeSync(mode)
+        context.dataStore.edit { it[KEY_TUI_THEME] = mode.name }
+    }
+
+    suspend fun addHistoryEntry(source: String, target: String, tier: String) {
+        val cleanSource = source.trim()
+        val cleanTarget = target.trim()
+        if (cleanSource.isBlank() || cleanTarget.isBlank() || cleanSource == cleanTarget) return
+
+        context.dataStore.edit { prefs ->
+            val current = parseHistory(prefs[KEY_RECENT_HISTORY]).toMutableList()
+            current.removeAll { it.source == cleanSource && it.target == cleanTarget }
+            current.add(
+                0,
+                TranslationHistoryEntry(
+                    source = cleanSource.take(240),
+                    target = cleanTarget.take(240),
+                    tier = tier,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+            prefs[KEY_RECENT_HISTORY] = serializeHistory(current.take(MAX_HISTORY_ENTRIES))
+        }
+    }
+
+    suspend fun clearHistory() {
+        context.dataStore.edit { it.remove(KEY_RECENT_HISTORY) }
     }
 }

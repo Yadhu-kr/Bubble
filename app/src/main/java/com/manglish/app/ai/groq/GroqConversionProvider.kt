@@ -21,21 +21,22 @@ class GroqConversionProvider : AiConversionProvider {
 
     override val providerName: String = "Groq (llama-3.3-70b-versatile)"
 
+    @Volatile
+    override var lastError: String? = null
+        private set
+
     companion object {
         private const val GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
         private const val MODEL = "llama-3.3-70b-versatile"
         private const val FALLBACK_MODEL = "llama-3.1-8b-instant"
 
         const val SYSTEM_PROMPT =
-            "You are an expert bidirectional translator between English and Manglish (Malayalam written phonetically using the English/Latin alphabet).\n\n" +
-            "CRITICAL INSTRUCTION: NEVER OUTPUT MALAYALAM SCRIPT (മലയാളം). ALL OUTPUT MUST STRICTLY USE THE LATIN / ENGLISH ALPHABET ONLY.\n\n" +
-            "Translation Rules:\n" +
-            "1. If translating English to Manglish:\n" +
-            "   - Translate into natural, modern, colloquial, fluent Manglish in Latin script (e.g., 'How are you?' -> 'Sughamaano?', 'Where are you going?' -> 'Evideya pokunne?', 'My head 😔' -> 'Ente thala vedanikkunnu 😔', 'Y bro, kinda ok to me' -> 'Athe bro, enikku kuzhappamilla / ok aanu', 'Did you eat?' -> 'Food kazhicho?').\n" +
-            "2. If translating Manglish to English:\n" +
-            "   - Translate into natural, conversational, fluent English (e.g., 'Enthokkeyund vishesham machane?' -> 'What\\'s up bro?', 'Njan naale varam' -> 'I will come tomorrow').\n" +
-            "3. Keep all emojis, punctuation, and essential formatting intact.\n" +
-            "4. Return ONLY the final translated text without any explanation, quotes, markdown backticks, or greetings."
+            "You translate between English and Manglish (Malayalam written strictly in Latin/English letters; NEVER output Malayalam Unicode script).\n" +
+            "Rules:\n" +
+            "- Preserve URLs, links, @mentions, emojis, numbers, and punctuation verbatim; never translate links.\n" +
+            "- EN->MG: natural colloquial Manglish (e.g., 'How are you?' -> 'Sughamaano?', 'Did you eat?' -> 'Food kazhicho?').\n" +
+            "- MG->EN: translate Kerala Manglish and mixed Manglish-English into clear, natural English (e.g., 'More than 1 week und' -> 'More than 1 week left', 'Appo website um venam' -> 'Then we need the website too'). If already pure standard English, return it unchanged.\n" +
+            "- Return ONLY the translated text without quotes, notes, or markdown."
     }
 
     override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
@@ -59,63 +60,86 @@ class GroqConversionProvider : AiConversionProvider {
     ): List<String> {
         val key = apiKey?.trim()
         if (key.isNullOrBlank() || messages.isEmpty()) {
-            return messages
+            return emptyList()
         }
 
         return withContext(Dispatchers.IO) {
-            val promptSb = StringBuilder("Translate the following numbered messages ")
-            when (direction) {
-                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> promptSb.append("from English to colloquial Manglish (Latin alphabet only):\n")
-                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> promptSb.append("from Manglish to fluent natural English:\n")
-                TranslationDirection.AUTO -> promptSb.append("bidirectionally (English -> Manglish in Latin script, or Manglish -> English):\n")
+            lastError = null
+            val header = when (direction) {
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH ->
+                    "Translate EVERY numbered message below into clear, natural English. Messages may be Manglish or mixed Manglish-English. If a message is already pure standard English, return it unchanged. Never translate URLs/links. Output ONLY numbered lines ('1. ...', '2. ...') without tags:\n\n"
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH ->
+                    "Translate EVERY numbered message below into natural, colloquial Manglish (Latin alphabet only, NEVER Malayalam script). Never translate URLs/links. Output ONLY numbered lines ('1. ...', '2. ...') without tags:\n\n"
+                TranslationDirection.AUTO ->
+                    "Translate EVERY numbered chat message below to the target language indicated:\n" +
+                        "- [EN->MG]: natural colloquial Manglish (Latin letters only, never Malayalam script).\n" +
+                        "- [MG->EN]: natural English (keep pure English unchanged).\n" +
+                        "Never translate URLs/links. Output ONLY numbered lines without repeating tags:\n\n"
             }
+            val promptSb = StringBuilder(header)
             messages.forEachIndexed { idx, msg ->
-                promptSb.append("${idx + 1}. $msg\n")
+                val singleLine = msg.replace(Regex("""\s*\R+\s*"""), " ").trim()
+                val tag = when (direction) {
+                    TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> "[EN->MG]"
+                    TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> "[MG->EN]"
+                    TranslationDirection.AUTO -> if (BidirectionalLanguageDetector.detect(singleLine) == LanguageMode.ENGLISH) "[EN->MG]" else "[MG->EN]"
+                }
+                promptSb.append("${idx + 1}. $tag $singleLine\n")
             }
-            promptSb.append("\nCRITICAL INSTRUCTION: Return ONLY the numbered translations in exact order formatted as:\n1. <translated text>\n2. <translated text>\nNever output Malayalam Unicode script.")
 
-            val req = ConversionRequest(rawText = promptSb.toString(), direction = direction, timeoutMs = 8000L)
-            val res = executeGroqCall(key, req)
-            if (res is ConversionResult.Success) {
-                val lines = res.outputText.lines()
-                val resultList = mutableListOf<String>()
-                for (i in messages.indices) {
-                    val prefix = "${i + 1}."
-                    val foundLine = lines.firstOrNull { it.trim().startsWith(prefix) }
-                    if (foundLine != null) {
-                        resultList.add(foundLine.trim().removePrefix(prefix).trim().trim('"'))
-                    } else if (i < lines.size && lines[i].isNotBlank()) {
-                        resultList.add(lines[i].replace(Regex("^\\d+\\.\\s*"), "").trim().trim('"'))
+            val modelsToTry = listOf(MODEL, FALLBACK_MODEL)
+            for (model in modelsToTry) {
+                val res = executeRawGroqCall(key, promptSb.toString(), timeoutMs = 10000L, model = model)
+                if (res is ConversionResult.Success) {
+                    val parsed = com.manglish.app.ai.gemini.GeminiConversionProvider.parseBatchResponse(
+                        res.outputText,
+                        messages.size
+                    )
+                    if (parsed.size == messages.size) {
+                        val merged = messages.indices.map { i -> parsed[i].ifBlank { messages[i] } }
+                        if (com.manglish.app.ai.gemini.GeminiConversionProvider.hasMeaningfulTranslation(messages, merged)) {
+                            lastError = null
+                            return@withContext merged
+                        } else {
+                            lastError = "Model echoed unchanged text"
+                        }
                     } else {
-                        resultList.add(messages[i])
+                        lastError = "Unparseable batch response"
                     }
-                }
-                resultList
-            } else {
-                messages.map { msg ->
-                    val r = convert(ConversionRequest(rawText = msg, direction = direction), key)
-                    if (r is ConversionResult.Success) r.outputText else msg
+                } else if (res is ConversionResult.Failure) {
+                    lastError = res.errorMessage
                 }
             }
+            emptyList()
         }
     }
 
     private fun executeGroqCall(apiKey: String, request: ConversionRequest): ConversionResult {
+        val userPrompt = buildPromptWithDirection(request.rawText, request.direction)
+        return executeRawGroqCall(apiKey, userPrompt, request.timeoutMs, request.rawText)
+    }
+
+    private fun executeRawGroqCall(
+        apiKey: String,
+        userPrompt: String,
+        timeoutMs: Long,
+        originalTextForError: String = userPrompt,
+        model: String = MODEL
+    ): ConversionResult {
         val startTime = System.currentTimeMillis()
         var connection: HttpURLConnection? = null
         try {
             val url = URL(GROQ_API_URL)
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = request.timeoutMs.toInt().coerceAtLeast(5000)
-                readTimeout = request.timeoutMs.toInt().coerceAtLeast(5000)
+                connectTimeout = timeoutMs.toInt().coerceIn(3000, 12000)
+                readTimeout = timeoutMs.toInt().coerceIn(3000, 12000)
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
 
-            val userPrompt = buildPromptWithDirection(request.rawText, request.direction)
-            val payload = buildRequestPayload(userPrompt)
+            val payload = buildRequestPayload(userPrompt, model = model)
 
             OutputStreamWriter(connection.outputStream, "UTF-8").use { writer ->
                 writer.write(payload.toString())
@@ -138,7 +162,7 @@ class GroqConversionProvider : AiConversionProvider {
                     )
                 } else {
                     return ConversionResult.Failure(
-                        originalText = request.rawText,
+                        originalText = originalTextForError,
                         errorMessage = "Empty response received from Groq."
                     )
                 }
@@ -147,13 +171,13 @@ class GroqConversionProvider : AiConversionProvider {
                     BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
                 } ?: "HTTP $responseCode"
                 return ConversionResult.Failure(
-                    originalText = request.rawText,
+                    originalText = originalTextForError,
                     errorMessage = "Groq API Error ($responseCode): $errorStr"
                 )
             }
         } catch (e: Exception) {
             return ConversionResult.Failure(
-                originalText = request.rawText,
+                originalText = originalTextForError,
                 errorMessage = "Groq Request Failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
             )
         } finally {
@@ -218,9 +242,9 @@ class GroqConversionProvider : AiConversionProvider {
         }
     }
 
-    private fun buildRequestPayload(userMessage: String): JSONObject {
+    private fun buildRequestPayload(userMessage: String, model: String = MODEL): JSONObject {
         return JSONObject().apply {
-            put("model", MODEL)
+            put("model", model)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system")
@@ -232,7 +256,7 @@ class GroqConversionProvider : AiConversionProvider {
                 })
             })
             put("temperature", 0.2)
-            put("max_tokens", 1024)
+            put("max_tokens", 2048)
             put("top_p", 0.95)
         }
     }
