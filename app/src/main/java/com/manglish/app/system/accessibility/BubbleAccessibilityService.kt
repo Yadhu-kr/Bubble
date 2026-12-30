@@ -16,6 +16,7 @@ import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.manglish.app.system.qs.BubbleTileService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -103,6 +104,31 @@ class BubbleAccessibilityService : AccessibilityService() {
         private val WHATSAPP_TITLE_IDS = listOf(
             "com.whatsapp:id/conversation_contact_name",
             "com.whatsapp.w4b:id/conversation_contact_name"
+        )
+
+        private val CHAT_HEADER_IDS = mapOf(
+            "com.whatsapp" to listOf(
+                "com.whatsapp:id/toolbar",
+                "com.whatsapp:id/conversation_contact",
+                "com.whatsapp:id/conversation_contact_name",
+                "com.whatsapp:id/conversation_contact_status",
+                "com.whatsapp:id/action_bar",
+                "com.whatsapp:id/header"
+            ),
+            "com.whatsapp.w4b" to listOf(
+                "com.whatsapp.w4b:id/toolbar",
+                "com.whatsapp.w4b:id/conversation_contact",
+                "com.whatsapp.w4b:id/conversation_contact_name",
+                "com.whatsapp.w4b:id/conversation_contact_status",
+                "com.whatsapp.w4b:id/action_bar",
+                "com.whatsapp.w4b:id/header"
+            ),
+            "com.instagram.android" to listOf(
+                "com.instagram.android:id/header_container",
+                "com.instagram.android:id/action_bar_container",
+                "com.instagram.android:id/thread_title",
+                "com.instagram.android:id/thread_subtitle"
+            )
         )
 
         private val WHATSAPP_HOME_TAB_IDS = listOf(
@@ -220,6 +246,7 @@ class BubbleAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         appendDiagnostic("[sys] a11y connected")
+        BubbleTileService.requestListeningState(applicationContext)
         evaluateChatContext()
     }
 
@@ -290,8 +317,26 @@ class BubbleAccessibilityService : AccessibilityService() {
                 if (!isChat) return
                 val cur = _chatContextFlow.value
                 if (cur.isInActiveChat) {
+                    val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+                    val chatRoot = findChatApplicationWindow()?.second
+                    val headerBottom = if (chatRoot != null) {
+                        computeChatHeaderBottom(pkg, chatRoot, screenHeight)
+                    } else {
+                        defaultHeaderBottomPx()
+                    }
+                    val composerTop = if (chatRoot != null) {
+                        computeComposerTop(pkg, chatRoot, headerBottom, screenHeight)
+                    } else {
+                        screenHeight
+                    }
                     val selected = event.source?.let {
-                        extractMessageFromNode(it, pkg, cur.activeChatTitle)
+                        extractMessageFromNode(
+                            node = it,
+                            pkg = pkg,
+                            activeTitle = cur.activeChatTitle,
+                            headerBottom = headerBottom,
+                            composerTop = composerTop
+                        )
                     }
                     if (selected != null) {
                         _selectedMessageFlow.value = selected
@@ -534,7 +579,16 @@ class BubbleAccessibilityService : AccessibilityService() {
                 val nowMs = System.currentTimeMillis()
                 val actionModeActive = isSelectionActionModeActive(pkg, root)
                 if (actionModeActive) {
-                    val foundSel = findSelectedMessageInWindow(pkg, root, chatTitle)
+                    val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+                    val headerBottom = computeChatHeaderBottom(pkg, root, screenHeight)
+                    val composerTop = computeComposerTop(pkg, root, headerBottom, screenHeight)
+                    val foundSel = findSelectedMessageInWindow(
+                        pkg = pkg,
+                        root = root,
+                        activeTitle = chatTitle,
+                        headerBottom = headerBottom,
+                        composerTop = composerTop
+                    )
                     if (foundSel != null) {
                         _selectedMessageFlow.value = foundSel
                     } else {
@@ -750,24 +804,48 @@ class BubbleAccessibilityService : AccessibilityService() {
 
     fun getLastChatSnapshot(): List<ScreenChatMessage> = lastChatSnapshot
 
-    /**
-     * Reads visible chat messages from the underlying chat window even when an overlay covers it.
-     */
-    fun readScreenChatMessages(): List<ScreenChatMessage> {
-        val chatWindow = findChatApplicationWindow()
-        if (chatWindow == null) {
-            appendDiagnostic("[scan] no chat window")
-            return emptyList()
-        }
-
-        val (pkg, root) = chatWindow
+    private fun statusBarHeightPx(): Int {
         val density = resources.displayMetrics.density
-        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        val headerBottom = (72 * density).toInt()
-        val activeTitle = _chatContextFlow.value.activeChatTitle.trim()
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else (36 * density).toInt()
+    }
 
-        // Find composer top bound so we never pick up draft input or bottom toolbar labels
+    private fun defaultHeaderBottomPx(): Int {
+        val density = resources.displayMetrics.density
+        return statusBarHeightPx() + (64 * density).toInt()
+    }
+
+    private fun computeChatHeaderBottom(
+        pkg: String,
+        root: AccessibilityNodeInfo,
+        screenHeight: Int
+    ): Int {
+        val density = resources.displayMetrics.density
+        val statusBarPx = statusBarHeightPx()
+        var headerBottom = defaultHeaderBottomPx()
+        val maxHeaderBottom = (screenHeight * 0.24f).toInt().coerceAtLeast(headerBottom)
+        val headerIds = CHAT_HEADER_IDS[pkg] ?: return headerBottom
+        val bounds = Rect()
+        try {
+            for (id in headerIds) {
+                val nodes = root.findAccessibilityNodeInfosByViewId(id) ?: continue
+                for (node in nodes) {
+                    node.getBoundsInScreen(bounds)
+                    if (bounds.bottom in statusBarPx..maxHeaderBottom) {
+                        headerBottom = maxOf(headerBottom, bounds.bottom + (4 * density).toInt())
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return headerBottom.coerceAtMost(maxHeaderBottom)
+    }
+
+    private fun computeComposerTop(
+        pkg: String,
+        root: AccessibilityNodeInfo,
+        headerBottom: Int,
+        screenHeight: Int
+    ): Int {
         val composerBounds = Rect()
         var composerTop = screenHeight
         try {
@@ -788,6 +866,27 @@ class BubbleAccessibilityService : AccessibilityService() {
                 }
             }
         } catch (_: Exception) {}
+        return composerTop
+    }
+
+    /**
+     * Reads visible chat messages from the underlying chat window even when an overlay covers it.
+     */
+    fun readScreenChatMessages(): List<ScreenChatMessage> {
+        val chatWindow = findChatApplicationWindow()
+        if (chatWindow == null) {
+            appendDiagnostic("[scan] no chat window")
+            return emptyList()
+        }
+
+        val (pkg, root) = chatWindow
+        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val headerBottom = computeChatHeaderBottom(pkg, root, screenHeight)
+        val activeTitle = _chatContextFlow.value.activeChatTitle.trim()
+
+        // Find composer top bound so we never pick up draft input or bottom toolbar labels
+        val composerTop = computeComposerTop(pkg, root, headerBottom, screenHeight)
 
         val extracted = mutableListOf<ScreenChatMessage>()
 
@@ -807,9 +906,14 @@ class BubbleAccessibilityService : AccessibilityService() {
                         if (!bounds.isEmpty &&
                             bounds.width() > 20 &&
                             bounds.height() > 14 &&
-                            bounds.bottom > headerBottom &&
                             bounds.top < screenHeight &&
-                            bounds.top < composerTop
+                            ChatScreenClassifier.isWithinChatMessageViewport(
+                                top = bounds.top,
+                                bottom = bounds.bottom,
+                                headerBottom = headerBottom,
+                                composerTop = composerTop,
+                                isKnownMessageId = true
+                            )
                         ) {
                             val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
                             extracted.add(
@@ -874,6 +978,11 @@ class BubbleAccessibilityService : AccessibilityService() {
             if (depth > maxDepth || visited[0] >= maxNodes) return
             visited[0]++
             try {
+                val viewId = node.viewIdResourceName ?: ""
+                val desc = node.contentDescription?.toString() ?: ""
+                if (ChatScreenClassifier.isHeaderOrToolbarNodeMeta(viewId, desc)) {
+                    return
+                }
                 val className = node.className?.toString() ?: ""
                 val isExcludedWidget = node.isEditable ||
                     className.contains("EditText", ignoreCase = true) ||
@@ -894,9 +1003,14 @@ class BubbleAccessibilityService : AccessibilityService() {
                             bounds.height() > 14 &&
                             bounds.left >= 0 &&
                             bounds.right <= screenWidth &&
-                            bounds.top >= headerBottom &&
                             bounds.bottom <= screenHeight &&
-                            bounds.top < composerTop - 8
+                            ChatScreenClassifier.isWithinChatMessageViewport(
+                                top = bounds.top,
+                                bottom = bounds.bottom,
+                                headerBottom = headerBottom,
+                                composerTop = composerTop,
+                                isKnownMessageId = false
+                            )
 
                         if (validBounds) {
                             val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
@@ -929,9 +1043,12 @@ class BubbleAccessibilityService : AccessibilityService() {
         return try {
             var current: AccessibilityNodeInfo? = node
             var ancestorLevel = 0
-            while (current != null && ancestorLevel <= 4) {
+            while (current != null && ancestorLevel <= 8) {
                 val viewId = current.viewIdResourceName ?: ""
                 val desc = current.contentDescription?.toString() ?: ""
+                if (ChatScreenClassifier.isHeaderOrToolbarNodeMeta(viewId, desc)) {
+                    return true
+                }
                 if (isKnownMessageTextId) {
                     if (ChatScreenClassifier.isStrictTextAncestorExcluded(viewId, desc)) {
                         return true
@@ -997,15 +1114,9 @@ class BubbleAccessibilityService : AccessibilityService() {
             fun walk(n: AccessibilityNodeInfo, depth: Int): Boolean {
                 if (depth > 6 || visited >= 90) return false
                 visited++
-                val idLower = (n.viewIdResourceName ?: "").lowercase(Locale.US)
-                if (idLower.contains("reaction_tray") ||
-                    idLower.contains("reactions_bar") ||
-                    idLower.contains("action_mode")
-                ) {
-                    return true
-                }
-                val descLower = (n.contentDescription?.toString() ?: "").lowercase(Locale.US)
-                if (descLower.contains("reaction tray") || descLower.contains("reactions")) {
+                val id = n.viewIdResourceName ?: ""
+                val desc = n.contentDescription?.toString() ?: ""
+                if (ChatScreenClassifier.isSelectionActionModeMeta(id, desc)) {
                     return true
                 }
                 val count = n.childCount
@@ -1025,7 +1136,9 @@ class BubbleAccessibilityService : AccessibilityService() {
     private fun extractMessageFromNode(
         node: AccessibilityNodeInfo,
         pkg: String,
-        activeTitle: String
+        activeTitle: String,
+        headerBottom: Int,
+        composerTop: Int
     ): SelectedChatMessage? {
         val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val knownIds = KNOWN_MESSAGE_TEXT_IDS[pkg].orEmpty()
@@ -1041,6 +1154,17 @@ class BubbleAccessibilityService : AccessibilityService() {
             if (isInsideExcludedContainer(target, isKnownMessageTextId = isKnownId)) return null
             val bounds = Rect()
             try { target.getBoundsInScreen(bounds) } catch (_: Exception) {}
+            if (bounds.isEmpty ||
+                !ChatScreenClassifier.isWithinChatMessageViewport(
+                    top = bounds.top,
+                    bottom = bounds.bottom,
+                    headerBottom = headerBottom,
+                    composerTop = composerTop,
+                    isKnownMessageId = isKnownId
+                )
+            ) {
+                return null
+            }
             val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
             return SelectedChatMessage(
                 packageName = pkg,
@@ -1067,7 +1191,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                 toSelected(node, selfText, isKnownId = knownIds.contains(selfId))?.let { return it }
             }
 
-            // Pass 3: Bounded TextView fallback skipping quoted holders
+            // Pass 3: Bounded TextView fallback skipping quoted holders and header/toolbar subtrees
             var visited = 0
             val maxNodes = 40
             var fallback: SelectedChatMessage? = null
@@ -1075,6 +1199,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                 if (depth > 5 || visited >= maxNodes) return null
                 visited++
                 val viewId = curr.viewIdResourceName ?: ""
+                val desc = curr.contentDescription?.toString() ?: ""
+                if (ChatScreenClassifier.isHeaderOrToolbarNodeMeta(viewId, desc)) return null
                 if (viewId.contains("quoted", ignoreCase = true)) return null
                 val className = curr.className?.toString() ?: ""
                 val text = curr.text?.toString()?.trim()
@@ -1106,16 +1232,42 @@ class BubbleAccessibilityService : AccessibilityService() {
     private fun findSelectedMessageInWindow(
         pkg: String,
         root: AccessibilityNodeInfo,
-        activeTitle: String
+        activeTitle: String,
+        headerBottom: Int,
+        composerTop: Int
     ): SelectedChatMessage? {
+        val knownIds = KNOWN_MESSAGE_TEXT_IDS[pkg].orEmpty()
         try {
             var visited = 0
             val maxNodes = 260
+            val bounds = Rect()
             fun walk(node: AccessibilityNodeInfo, depth: Int): SelectedChatMessage? {
                 if (depth > 14 || visited >= maxNodes) return null
                 visited++
+                val viewId = node.viewIdResourceName ?: ""
+                val desc = node.contentDescription?.toString() ?: ""
+                if (ChatScreenClassifier.isHeaderOrToolbarNodeMeta(viewId, desc)) {
+                    return null
+                }
+                bounds.setEmpty()
+                try { node.getBoundsInScreen(bounds) } catch (_: Exception) {}
+                if (!bounds.isEmpty && (bounds.bottom <= headerBottom || bounds.top >= composerTop)) {
+                    return null
+                }
                 if (node.isSelected || node.isChecked) {
-                    extractMessageFromNode(node, pkg, activeTitle)?.let { return it }
+                    val className = node.className?.toString() ?: ""
+                    val isStandaloneUnknownTextView = knownIds.isNotEmpty() &&
+                        className.contains("TextView", ignoreCase = true) &&
+                        !knownIds.contains(viewId)
+                    if (!isStandaloneUnknownTextView) {
+                        extractMessageFromNode(
+                            node = node,
+                            pkg = pkg,
+                            activeTitle = activeTitle,
+                            headerBottom = headerBottom,
+                            composerTop = composerTop
+                        )?.let { return it }
+                    }
                 }
                 val count = node.childCount
                 for (i in 0 until count) {
@@ -1144,6 +1296,7 @@ class BubbleAccessibilityService : AccessibilityService() {
             instance = null
         }
         appendDiagnostic("[sys] a11y disconnected")
+        BubbleTileService.requestListeningState(applicationContext)
         _typingStateFlow.value = null
         _selectedMessageFlow.value = null
         _chatContextFlow.value = ChatScreenContext()

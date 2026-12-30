@@ -237,7 +237,12 @@ object ChatScreenClassifier {
         "delivered",
         "sent",
         "you reacted",
-        "reacted"
+        "reacted",
+        "tap here for group info",
+        "tap here for contact info",
+        "click here for group info",
+        "click here for contact info",
+        "active now"
     )
 
     private val IGNORED_PREFIXES = listOf(
@@ -256,7 +261,42 @@ object ChatScreenClassifier {
         "missed voice call",
         "missed video call",
         "file:",
-        "pdf"
+        "pdf",
+        "last seen ",
+        "tap here for ",
+        "click here for "
+    )
+
+    private val HEADER_OR_TOOLBAR_ID_SUBSTRINGS = listOf(
+        "conversation_contact",
+        "contact_status",
+        "contact_name",
+        "conversation_title",
+        "chat_title",
+        "chat_subtitle",
+        "thread_title",
+        "thread_subtitle",
+        "header_title",
+        "header_subtitle",
+        "header_container",
+        "thread_header",
+        "chat_header",
+        "title_container",
+        "group_participants",
+        "participants",
+        "action_bar",
+        "appbar",
+        "collapsing_toolbar",
+        "top_bar",
+        "toolbar"
+    )
+
+    private val HEADER_OR_TOOLBAR_DESC_SUBSTRINGS = listOf(
+        "navigate up",
+        "tap here for group info",
+        "tap here for contact info",
+        "group info",
+        "contact info"
     )
 
     private val EXCLUDED_VIEW_ID_SUBSTRINGS = listOf(
@@ -266,7 +306,13 @@ object ChatScreenClassifier {
         "pinned_message", "quoted_message", "quoted_text", "clips", "reel",
         "media_share", "xma", "direct_media", "reshare", "story_share",
         "felix", "igtv", "attachment", "reaction", "action_mode", "toolbar",
-        "header", "date_wrapper"
+        "header", "date_wrapper", "subtitle",
+        "conversation_contact", "contact_status", "contact_name",
+        "conversation_title", "chat_title", "chat_subtitle",
+        "thread_title", "thread_subtitle", "header_title", "header_subtitle",
+        "header_container", "thread_header", "chat_header", "title_container",
+        "group_participants", "participants", "action_bar", "appbar",
+        "collapsing_toolbar", "top_bar"
     )
 
     private val EXCLUDED_DESC_SUBSTRINGS = listOf(
@@ -337,7 +383,10 @@ object ChatScreenClassifier {
         "quoted_message", "quoted_text", "quoted_title", "pinned_message",
         "link_preview", "web_page_preview", "transcript", "transcription",
         "ptt", "audio_player", "voice_note", "clips", "reel",
-        "media_share", "xma", "story_share", "action_mode", "toolbar", "date_wrapper"
+        "media_share", "xma", "story_share", "action_mode", "toolbar", "date_wrapper",
+        "conversation_contact", "contact_status", "contact_name",
+        "header_container", "thread_header", "chat_header", "title_container",
+        "action_bar", "appbar", "collapsing_toolbar", "top_bar", "group_participants"
     )
 
     private val STRICT_TEXT_ANCESTOR_EXCLUDED_DESCS = listOf(
@@ -353,6 +402,53 @@ object ChatScreenClassifier {
         "play voice message", "pause voice message", "voice message",
         "shared a reel", "sent a reel"
     )
+
+    fun isHeaderOrToolbarNodeMeta(viewId: String, contentDesc: String): Boolean {
+        val idLower = viewId.lowercase()
+        if (idLower.isNotEmpty() && HEADER_OR_TOOLBAR_ID_SUBSTRINGS.any { idLower.contains(it) }) {
+            return true
+        }
+        val descLower = contentDesc.trim().lowercase()
+        if (descLower.isNotEmpty() && HEADER_OR_TOOLBAR_DESC_SUBSTRINGS.any { descLower.contains(it) }) {
+            return true
+        }
+        return false
+    }
+
+    fun isSelectionActionModeMeta(viewId: String, contentDesc: String): Boolean {
+        val idLower = viewId.lowercase()
+        if (idLower.isNotEmpty() && (
+                idLower.contains("reaction_tray") ||
+                    idLower.contains("reactions_bar") ||
+                    idLower.contains("reactions_tray") ||
+                    idLower.contains("action_mode")
+                )
+        ) {
+            return true
+        }
+        val descLower = contentDesc.trim().lowercase()
+        if (descLower.contains("reaction tray")) {
+            return true
+        }
+        return false
+    }
+
+    fun isWithinChatMessageViewport(
+        top: Int,
+        bottom: Int,
+        headerBottom: Int,
+        composerTop: Int,
+        isKnownMessageId: Boolean
+    ): Boolean {
+        if (bottom <= top || bottom <= headerBottom || top >= composerTop) {
+            return false
+        }
+        return if (!isKnownMessageId) {
+            top >= headerBottom && top < composerTop - 8
+        } else {
+            true
+        }
+    }
 
     fun isExcludedNodeMeta(viewId: String, contentDesc: String): Boolean {
         val idLower = viewId.lowercase()

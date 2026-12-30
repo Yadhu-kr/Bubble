@@ -1,8 +1,11 @@
 package com.manglish.app.ui.screens
 
 import android.app.AppOpsManager
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -48,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.manglish.app.R
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
 import com.manglish.app.data.preferences.UserPreferences
@@ -55,6 +59,7 @@ import com.manglish.app.data.preferences.UserPreferencesRepository
 import com.manglish.app.engine.mapper.BidirectionalLocalEngine
 import com.manglish.app.system.accessibility.BubbleAccessibilityService
 import com.manglish.app.system.bubble.FloatingBubbleService
+import com.manglish.app.system.qs.BubbleTileService
 import com.manglish.app.ui.components.StatusDot
 import com.manglish.app.ui.components.matrixGridBackground
 import com.manglish.app.ui.theme.TuiTheme
@@ -168,6 +173,47 @@ fun MainScreen(
 
     fun openA11ySettings() {
         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    fun requestAddQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val statusBarManager = context.getSystemService(StatusBarManager::class.java)
+            if (statusBarManager == null) {
+                Toast.makeText(
+                    context,
+                    "Pull down Quick Settings, tap Edit, and add Bubble.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            try {
+                statusBarManager.requestAddTileService(
+                    ComponentName(context, BubbleTileService::class.java),
+                    context.getString(R.string.qs_tile_label),
+                    Icon.createWithResource(context, R.drawable.ic_notification),
+                    context.mainExecutor
+                ) { result ->
+                    when (result) {
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                            Toast.makeText(context, "Bubble tile added to Quick Settings", Toast.LENGTH_SHORT).show()
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                            Toast.makeText(context, "Bubble tile is already in Quick Settings", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context,
+                    "Pull down Quick Settings, tap Edit, and add Bubble.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            Toast.makeText(
+                context,
+                "Pull down Quick Settings, tap Edit, and drag Bubble in.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     fun toggleBubbleService() {
@@ -354,7 +400,8 @@ fun MainScreen(
                             onOpenAiEngine = { subRoute = SubRoute.AI_ENGINE },
                             onOpenDiagnostics = { subRoute = SubRoute.DIAGNOSTICS },
                             onOpenOverlaySettings = ::openOverlayPermission,
-                            onOpenA11ySettings = ::openA11ySettings
+                            onOpenA11ySettings = ::openA11ySettings,
+                            onAddQuickSettingsTile = ::requestAddQuickSettingsTile
                         )
                     }
                 }

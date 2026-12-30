@@ -62,6 +62,7 @@ import com.manglish.app.system.accessibility.ScreenChatMessage
 import com.manglish.app.system.accessibility.SelectedChatMessage
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.system.network.NetworkMonitor
+import com.manglish.app.system.qs.BubbleTileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -344,6 +345,7 @@ class FloatingBubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         _isRunning.value = true
+        BubbleTileService.requestListeningState(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundNotification()
         createBubbleView()
@@ -2447,6 +2449,7 @@ class FloatingBubbleService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        BubbleTileService.requestListeningState(applicationContext)
         super.onDestroy()
         snapAnimator?.cancel()
         previewHideJob?.cancel()

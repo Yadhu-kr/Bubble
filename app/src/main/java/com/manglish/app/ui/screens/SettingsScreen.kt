@@ -78,7 +78,8 @@ fun SettingsScreen(
     onOpenAiEngine: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
-    onOpenA11ySettings: () -> Unit
+    onOpenA11ySettings: () -> Unit,
+    onAddQuickSettingsTile: () -> Unit
 ) {
     val p = TuiTheme.palette
     val scope = rememberCoroutineScope()
@@ -200,6 +201,13 @@ fun SettingsScreen(
                     value = "$diagLogCount EVENTS",
                     showChevron = true,
                     onClick = onOpenDiagnostics
+                )
+                HorizontalDivider(thickness = 1.dp, color = p.border)
+                DottedLeaderRow(
+                    label = "QUICK SETTINGS TILE",
+                    value = "ADD TILE",
+                    showChevron = true,
+                    onClick = onAddQuickSettingsTile
                 )
                 HorizontalDivider(thickness = 1.dp, color = p.border)
                 DottedLeaderRow(

@@ -252,4 +252,114 @@ class ChatScreenClassifierTest {
         assertFalse(ChatScreenClassifier.isVoiceOrReelSiblingMeta("com.whatsapp:id/quoted_thumb", ""))
         assertFalse(ChatScreenClassifier.isVoiceOrReelSiblingMeta("com.whatsapp:id/image_view", ""))
     }
+
+    @Test
+    fun `header and toolbar helpers reject whatsapp and instagram group header metadata`() {
+        val headerIds = listOf(
+            "com.whatsapp:id/conversation_contact_status",
+            "com.whatsapp:id/conversation_contact",
+            "com.whatsapp:id/conversation_contact_name",
+            "com.whatsapp:id/toolbar",
+            "com.instagram.android:id/thread_subtitle"
+        )
+        for (id in headerIds) {
+            assertTrue("Expected header rejected for $id", ChatScreenClassifier.isHeaderOrToolbarNodeMeta(id, ""))
+            assertTrue("Expected excluded rejected for $id", ChatScreenClassifier.isExcludedNodeMeta(id, ""))
+        }
+        assertTrue(ChatScreenClassifier.isStrictTextAncestorExcluded("com.whatsapp:id/conversation_contact_status", ""))
+        assertTrue(ChatScreenClassifier.isStrictTextAncestorExcluded("com.whatsapp:id/conversation_contact", ""))
+        assertTrue(ChatScreenClassifier.isStrictTextAncestorExcluded("com.whatsapp:id/conversation_contact_name", ""))
+        assertTrue(ChatScreenClassifier.isStrictTextAncestorExcluded("com.whatsapp:id/toolbar", ""))
+        assertTrue(ChatScreenClassifier.isHeaderOrToolbarNodeMeta("", "Tap here for group info"))
+        assertFalse(ChatScreenClassifier.isHeaderOrToolbarNodeMeta("com.whatsapp:id/message_text", ""))
+        assertFalse(ChatScreenClassifier.isHeaderOrToolbarNodeMeta("com.whatsapp:id/contact_photo", ""))
+    }
+
+    @Test
+    fun `isSelectionActionModeMeta ignores static reaction pills and matches real action bars`() {
+        assertFalse(ChatScreenClassifier.isSelectionActionModeMeta("", "Reactions: ❤️"))
+        assertFalse(ChatScreenClassifier.isSelectionActionModeMeta("", "2 reactions"))
+        assertFalse(ChatScreenClassifier.isSelectionActionModeMeta("", "1 reaction"))
+        assertFalse(ChatScreenClassifier.isSelectionActionModeMeta("com.whatsapp:id/reactions_bubble_layout", "❤️"))
+        assertTrue(ChatScreenClassifier.isSelectionActionModeMeta("com.whatsapp:id/action_mode_bar", ""))
+        assertTrue(ChatScreenClassifier.isSelectionActionModeMeta("com.whatsapp:id/reactions_tray", ""))
+        assertTrue(ChatScreenClassifier.isSelectionActionModeMeta("com.whatsapp:id/reaction_tray", ""))
+        assertTrue(ChatScreenClassifier.isSelectionActionModeMeta("com.whatsapp:id/reactions_bar", ""))
+        assertTrue(ChatScreenClassifier.isSelectionActionModeMeta("", "Reaction tray"))
+    }
+
+    @Test
+    fun `isWithinChatMessageViewport blocks header and composer nodes while keeping chat messages`() {
+        val headerBottom = 270
+        val composerTop = 2100
+
+        // Header / subtitle marquee node entirely above headerBottom
+        assertFalse(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 180,
+                bottom = 240,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = true
+            )
+        )
+        assertFalse(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 180,
+                bottom = 240,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = false
+            )
+        )
+
+        // Composer node
+        assertFalse(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 2100,
+                bottom = 2200,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = true
+            )
+        )
+
+        // Normal message inside viewport
+        assertTrue(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 500,
+                bottom = 600,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = false
+            )
+        )
+
+        // Partially scrolled tall known message overlapping headerBottom
+        assertTrue(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 230,
+                bottom = 420,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = true
+            )
+        )
+        assertFalse(
+            ChatScreenClassifier.isWithinChatMessageViewport(
+                top = 230,
+                bottom = 420,
+                headerBottom = headerBottom,
+                composerTop = composerTop,
+                isKnownMessageId = false
+            )
+        )
+    }
+
+    @Test
+    fun `isIgnoredMessageText ignores group and contact header status strings`() {
+        assertTrue(ChatScreenClassifier.isIgnoredMessageText("Tap here for group info"))
+        assertTrue(ChatScreenClassifier.isIgnoredMessageText("Tap here for contact info"))
+        assertTrue(ChatScreenClassifier.isIgnoredMessageText("Last seen today at 5:30 pm"))
+    }
 }
