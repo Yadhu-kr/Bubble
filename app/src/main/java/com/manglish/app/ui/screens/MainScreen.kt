@@ -1,15 +1,19 @@
 package com.manglish.app.ui.screens
 
-import android.app.AppOpsManager
+import android.Manifest
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -51,9 +55,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.manglish.app.BuildConfig
 import com.manglish.app.R
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
+import com.manglish.app.data.cache.TranslationCacheStore
 import com.manglish.app.data.preferences.UserPreferences
 import com.manglish.app.data.preferences.UserPreferencesRepository
 import com.manglish.app.engine.mapper.BidirectionalLocalEngine
@@ -82,8 +88,7 @@ private enum class SubRoute {
 private data class PermissionSnapshot(
     val hasOverlay: Boolean = false,
     val isA11yEnabled: Boolean = false,
-    val isA11yLive: Boolean = false,
-    val hasUsageStats: Boolean = false
+    val isA11yLive: Boolean = false
 )
 
 private fun readPermissionSnapshot(context: Context): PermissionSnapshot {
@@ -94,34 +99,10 @@ private fun readPermissionSnapshot(context: Context): PermissionSnapshot {
     }
     val a11yEnabled = BubbleAccessibilityService.isAccessibilityPermissionGranted(context)
     val a11yLive = BubbleAccessibilityService.isRunning
-    val usage = try {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
-        if (appOps == null) false
-        else {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                appOps.unsafeCheckOpNoThrow(
-                    AppOpsManager.OPSTR_GET_USAGE_STATS,
-                    android.os.Process.myUid(),
-                    context.packageName
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                appOps.checkOpNoThrow(
-                    AppOpsManager.OPSTR_GET_USAGE_STATS,
-                    android.os.Process.myUid(),
-                    context.packageName
-                )
-            }
-            mode == AppOpsManager.MODE_ALLOWED
-        }
-    } catch (_: Exception) {
-        false
-    }
     return PermissionSnapshot(
         hasOverlay = overlay,
         isA11yEnabled = a11yEnabled,
-        isA11yLive = a11yLive,
-        hasUsageStats = usage
+        isA11yLive = a11yLive
     )
 }
 
@@ -154,9 +135,28 @@ fun MainScreen(
     val chatCtx by BubbleAccessibilityService.chatContextFlow.collectAsState()
     val diagLogs by BubbleAccessibilityService.diagnosticLogsFlow.collectAsState()
 
-    val localEngine = remember { BidirectionalLocalEngine() }
+    val localEngine = remember(prefs.customPhrases) {
+        BidirectionalLocalEngine(customPhrasesProvider = { prefs.customPhrases })
+    }
     val geminiProvider = remember { GeminiConversionProvider() }
     val groqProvider = remember { GroqConversionProvider() }
+    val cacheStore = remember(context) { TranslationCacheStore.shared(context) }
+    var cacheEntryCount by remember { mutableStateOf(cacheStore.size()) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                perms = readPermissionSnapshot(context)
+                cacheEntryCount = cacheStore.size()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val a11yLiveNow = perms.isA11yLive || BubbleAccessibilityService.isRunning
 
@@ -218,11 +218,17 @@ fun MainScreen(
 
     fun toggleBubbleService() {
         if (isServiceRunning) {
-            context.stopService(Intent(context, FloatingBubbleService::class.java))
+            FloatingBubbleService.stopUserRequested(context)
         } else {
             if (!perms.hasOverlay) {
                 openOverlayPermission()
                 return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
             val intent = Intent(context, FloatingBubbleService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -332,6 +338,8 @@ fun MainScreen(
             ) { (activeSub, activeTab) ->
                 when (activeSub) {
                     SubRoute.PHRASEBOOK -> PhrasebookScreen(
+                        prefs = prefs,
+                        preferencesRepository = preferencesRepository,
                         onBack = { subRoute = SubRoute.NONE },
                         onSelectPhrase = { phrase ->
                             workbenchInput = phrase
@@ -354,7 +362,11 @@ fun MainScreen(
                     )
                     SubRoute.DIAGNOSTICS -> DiagnosticsScreen(
                         context = context,
+                        prefs = prefs,
+                        geminiProvider = geminiProvider,
+                        cacheStore = cacheStore,
                         diagLogs = diagLogs,
+                        onClearDiagnostics = { BubbleAccessibilityService.clearDiagnostics() },
                         onBack = { subRoute = SubRoute.NONE }
                     )
                     SubRoute.NONE -> when (activeTab) {
@@ -396,6 +408,13 @@ fun MainScreen(
                             isA11yEnabled = perms.isA11yEnabled,
                             isA11yLive = a11yLiveNow,
                             diagLogCount = diagLogs.size,
+                            cacheEntryCount = cacheEntryCount,
+                            appVersion = BuildConfig.VERSION_NAME,
+                            onClearCache = {
+                                cacheStore.clear()
+                                cacheEntryCount = 0
+                                Toast.makeText(context, "Translation cache cleared", Toast.LENGTH_SHORT).show()
+                            },
                             onOpenBubbleLayout = { subRoute = SubRoute.BUBBLE_LAYOUT },
                             onOpenAiEngine = { subRoute = SubRoute.AI_ENGINE },
                             onOpenDiagnostics = { subRoute = SubRoute.DIAGNOSTICS },

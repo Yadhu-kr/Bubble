@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipboardManager
 import android.content.Context
@@ -21,7 +22,9 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -32,6 +35,8 @@ import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +47,7 @@ import com.manglish.app.R
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
 import com.manglish.app.ai.provider.AiConversionProvider
+import com.manglish.app.data.cache.TranslationCacheStore
 import com.manglish.app.data.preferences.BubbleDockEdge
 import com.manglish.app.data.preferences.Provider
 import com.manglish.app.data.preferences.TuiThemeMode
@@ -55,6 +61,7 @@ import com.manglish.app.domain.model.ConversionResult
 import com.manglish.app.domain.model.TranslationDirection
 import com.manglish.app.engine.mapper.BidirectionalDictionary
 import com.manglish.app.engine.mapper.BidirectionalLocalEngine
+import com.manglish.app.engine.normalizer.ChatTextCleaner
 import com.manglish.app.system.accessibility.BubbleAccessibilityService
 import com.manglish.app.system.accessibility.ChatScreenClassifier
 import com.manglish.app.system.accessibility.ChatScreenContext
@@ -63,6 +70,7 @@ import com.manglish.app.system.accessibility.SelectedChatMessage
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.system.network.NetworkMonitor
 import com.manglish.app.system.qs.BubbleTileService
+import com.manglish.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,11 +114,15 @@ class FloatingBubbleService : Service() {
 
     companion object {
         const val ACTION_SHOW_PREVIEW = "com.manglish.app.ACTION_SHOW_PREVIEW"
+        const val ACTION_PAUSE_15M = "com.manglish.app.ACTION_PAUSE_15M"
+        const val ACTION_RESUME = "com.manglish.app.ACTION_RESUME"
+        const val ACTION_STOP = "com.manglish.app.ACTION_STOP"
         const val EXTRA_PREVIEW_DURATION_MS = "preview_duration_ms"
         private const val CHANNEL_ID = "manglish_bubble_channel"
         private const val NOTIF_ID = 101
         private const val LONG_PRESS_MS = 420L
-        private const val MAX_CACHE_SIZE = 100
+        private const val PAUSE_DURATION_MS = 15 * 60 * 1000L
+        private const val UNDO_PILL_MS = 5000L
         private const val BATCH_AI_TIMEOUT_MS = 26000L
 
         private val EASE_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
@@ -119,6 +131,11 @@ class FloatingBubbleService : Service() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        fun stopUserRequested(context: Context) {
+            UserPreferencesRepository(context.applicationContext).setWasServiceRunningSync(false)
+            context.stopService(Intent(context, FloatingBubbleService::class.java))
+        }
 
         private val ESPRESSO_MATRIX = OverlayPalette(
             bg = Color.parseColor("#140E0E"),
@@ -159,10 +176,6 @@ class FloatingBubbleService : Service() {
             ok = Color.parseColor("#2E7D44"),
             err = Color.parseColor("#B8392E")
         )
-
-        private val WA_HEADER_REGEX = Regex(
-            """^(\[\d{1,2}:\d{2}(?:\s*[apAP][mM])?,\s*\d{1,2}/\d{1,2}/\d{2,4}\]|\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\s*-\s*)\s*[^:]+:\s*"""
-        )
     }
 
     private lateinit var windowManager: WindowManager
@@ -170,16 +183,12 @@ class FloatingBubbleService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val preferencesRepository by lazy { UserPreferencesRepository(applicationContext) }
-    private val localEngine by lazy { BidirectionalLocalEngine() }
+    private val cacheStore by lazy { TranslationCacheStore.shared(applicationContext) }
+    private val localEngine by lazy {
+        BidirectionalLocalEngine(customPhrasesProvider = { cachedPrefs.customPhrases })
+    }
     private val geminiProvider by lazy { GeminiConversionProvider() }
     private val groqProvider by lazy { GroqConversionProvider() }
-
-    private val cacheLock = Any()
-    private val translationCache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-            return size > MAX_CACHE_SIZE
-        }
-    }
 
     @Volatile
     private var cachedPrefs: UserPreferences = UserPreferences()
@@ -194,9 +203,21 @@ class FloatingBubbleService : Service() {
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var handleView: DotMatrixHandleView? = null
     private var pillView: LinearLayout? = null
+    private var pillDirTv: TextView? = null
     private var pillTextTv: TextView? = null
     private var pillSetTv: TextView? = null
     private var pillOnLeft: Boolean = true
+    private var pillDirectionOverride: TranslationDirection? = null
+    private var lastPillSourceText: String = ""
+    private var isShowingUndoPill: Boolean = false
+    private var lastUndoOriginalText: String = ""
+    private var undoHideJob: Job? = null
+    private var pausedUntilMs: Long = 0L
+    private var pauseResumeJob: Job? = null
+    private var handleResetJob: Job? = null
+    private var autoEditJob: Job? = null
+    private var writeTranslationJob: Job? = null
+    private val pillRefreshFlow = MutableStateFlow(0)
 
     private var overlayHostView: FrameLayout? = null
     private var collapsingHostView: FrameLayout? = null
@@ -281,12 +302,37 @@ class FloatingBubbleService : Service() {
         return cachedPrefs.activeKeysForSelectedProvider()
     }
 
-    private fun buildEngine(): MultiTierConversionEngine = MultiTierConversionEngine(
-        localEngine = localEngine,
-        aiProvider = getActiveAiProvider(),
-        isNetworkOnlineProvider = { NetworkMonitor.isOnline(applicationContext) },
-        apiKeysProvider = { getActiveApiKeys() }
-    )
+    private fun getSecondaryAiProvider(): AiConversionProvider? {
+        if (!cachedPrefs.isAiFallbackEnabled || !cachedPrefs.autoProviderFailover) return null
+        return when (cachedPrefs.secondaryProvider()) {
+            Provider.GROQ -> groqProvider
+            Provider.GEMINI -> geminiProvider
+        }
+    }
+
+    private fun getSecondaryApiKeys(): List<String> {
+        if (!cachedPrefs.isAiFallbackEnabled || !cachedPrefs.autoProviderFailover) return emptyList()
+        return cachedPrefs.activeKeysForSecondaryProvider()
+    }
+
+    private fun buildEngine(): MultiTierConversionEngine {
+        val secondary = getSecondaryAiProvider()
+        return MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = getActiveAiProvider(),
+            isNetworkOnlineProvider = { NetworkMonitor.isOnline(applicationContext) },
+            apiKeysProvider = { getActiveApiKeys() },
+            fallbackAiProvider = secondary,
+            fallbackApiKeysProvider = if (secondary != null) {
+                { getSecondaryApiKeys() }
+            } else {
+                null
+            }
+        )
+    }
+
+    private fun hasAnyActiveAiKey(): Boolean =
+        cachedPrefs.isAiFallbackEnabled && (getActiveApiKeys().isNotEmpty() || getSecondaryApiKeys().isNotEmpty())
 
     private fun summarizeAiError(raw: String?): String {
         val msg = raw.orEmpty()
@@ -306,32 +352,37 @@ class FloatingBubbleService : Service() {
 
     private fun cacheKey(
         text: String,
-        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH,
+        preserveStyle: Boolean = cachedPrefs.preserveChatPersonality
     ): String {
-        return "${cachedPrefs.selectedProvider.name}|${direction.name}|${text.trim()}"
+        val toneTag = if (preserveStyle) "casual" else "polite"
+        return "${cachedPrefs.selectedProvider.name}|$toneTag|${direction.name}|${text.trim()}"
     }
 
     private fun getCachedTranslation(
         text: String,
-        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH,
+        preserveStyle: Boolean = cachedPrefs.preserveChatPersonality
     ): String? {
-        return synchronized(cacheLock) { translationCache[cacheKey(text, direction)] }
+        return cacheStore.get(cacheKey(text, direction, preserveStyle))
     }
 
     private fun putCachedTranslation(
         text: String,
         output: String,
-        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+        direction: TranslationDirection = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH,
+        preserveStyle: Boolean = cachedPrefs.preserveChatPersonality
     ) {
         val trimmedIn = text.trim()
         val trimmedOut = output.trim()
-        if (trimmedOut.isBlank()) return
+        if (trimmedOut.isBlank() || MultiTierConversionEngine.containsMalayalamScript(trimmedOut)) return
         // Allow caching unchanged text for MG->EN so pure-English messages aren't re-sent to AI
         if (direction != TranslationDirection.FORCE_MANGLISH_TO_ENGLISH &&
             trimmedOut.equals(trimmedIn, ignoreCase = true)
         ) return
-        synchronized(cacheLock) {
-            translationCache[cacheKey(trimmedIn, direction)] = trimmedOut
+        cacheStore.put(cacheKey(trimmedIn, direction, preserveStyle), trimmedOut)
+        serviceScope.launch(Dispatchers.IO) {
+            cacheStore.saveToDisk()
         }
     }
 
@@ -345,6 +396,8 @@ class FloatingBubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         _isRunning.value = true
+        preferencesRepository.setWasServiceRunningSync(true)
+        cacheStore.loadFromDisk()
         BubbleTileService.requestListeningState(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundNotification()
@@ -354,13 +407,45 @@ class FloatingBubbleService : Service() {
         observeSmartPill()
         observeSelectedMessage()
         startClipboardObserver()
-        BubbleAccessibilityService.appendDiagnostic("[svc] bubble daemon started")
+        BubbleAccessibilityService.appendDiagnostic("[svc] bubble daemon started (cache=${cacheStore.size()})")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_SHOW_PREVIEW) {
-            val durationMs = intent.getLongExtra(EXTRA_PREVIEW_DURATION_MS, 5000L).coerceIn(1500L, 15000L)
-            triggerPreview(durationMs)
+        when (intent?.action) {
+            ACTION_SHOW_PREVIEW -> {
+                val durationMs = intent.getLongExtra(EXTRA_PREVIEW_DURATION_MS, 5000L).coerceIn(1500L, 15000L)
+                triggerPreview(durationMs)
+            }
+            ACTION_PAUSE_15M -> {
+                pausedUntilMs = System.currentTimeMillis() + PAUSE_DURATION_MS
+                collapsePopup(immediate = true)
+                dismissScreenTranslationOverlay()
+                dismissSelectedMessageOverlay(immediate = true)
+                dismissClipboardPreviewPill()
+                hidePill()
+                updateForegroundNotification()
+                applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                pauseResumeJob?.cancel()
+                pauseResumeJob = serviceScope.launch {
+                    delay(PAUSE_DURATION_MS)
+                    pausedUntilMs = 0L
+                    updateForegroundNotification()
+                    applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                }
+                BubbleAccessibilityService.appendDiagnostic("[svc] paused 15m")
+            }
+            ACTION_RESUME -> {
+                pausedUntilMs = 0L
+                pauseResumeJob?.cancel()
+                updateForegroundNotification()
+                applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                BubbleAccessibilityService.appendDiagnostic("[svc] resumed")
+            }
+            ACTION_STOP -> {
+                preferencesRepository.setWasServiceRunningSync(false)
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         return START_STICKY
     }
@@ -380,6 +465,53 @@ class FloatingBubbleService : Service() {
         }
     }
 
+    private fun buildServiceNotification(): Notification {
+        val isPaused = System.currentTimeMillis() < pausedUntilMs
+        val piFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val openAppPi = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            piFlags
+        )
+        val pauseResumeAction = if (isPaused) {
+            val resumePi = PendingIntent.getService(
+                this,
+                1,
+                Intent(this, FloatingBubbleService::class.java).apply { action = ACTION_RESUME },
+                piFlags
+            )
+            NotificationCompat.Action.Builder(0, "Resume", resumePi).build()
+        } else {
+            val pausePi = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, FloatingBubbleService::class.java).apply { action = ACTION_PAUSE_15M },
+                piFlags
+            )
+            NotificationCompat.Action.Builder(0, "Pause 15m", pausePi).build()
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, FloatingBubbleService::class.java).apply { action = ACTION_STOP },
+            piFlags
+        )
+        val stopAction = NotificationCompat.Action.Builder(0, "Stop", stopPi).build()
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(if (isPaused) "Bubble paused" else "Bubble active")
+            .setContentText(if (isPaused) "Paused for 15 minutes · tap Resume" else "Ready inside supported chats")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentIntent(openAppPi)
+            .addAction(pauseResumeAction)
+            .addAction(stopAction)
+            .setOngoing(true)
+            .build()
+    }
+
     private fun startForegroundNotification() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -390,15 +522,17 @@ class FloatingBubbleService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager?.createNotificationChannel(channel)
         }
+        startForeground(NOTIF_ID, buildServiceNotification())
+    }
 
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Bubble active")
-            .setContentText("Ready inside supported chats")
-            .setSmallIcon(R.drawable.ic_notification)
-            .setOngoing(true)
-            .build()
+    private fun updateForegroundNotification() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(NOTIF_ID, buildServiceNotification())
+    }
 
-        startForeground(NOTIF_ID, notification)
+    private fun isChatMuted(ctx: ChatScreenContext): Boolean {
+        val key = ChatScreenClassifier.muteKey(ctx.appKey, ctx.activeChatTitle)
+        return key.isNotEmpty() && cachedPrefs.mutedChats.contains(key)
     }
 
     private fun observePreferences() {
@@ -441,8 +575,9 @@ class FloatingBubbleService : Service() {
                 val leftActiveChat = cachedPrefs.chatOnlyMode &&
                     ctx.packageName.isNotBlank() &&
                     !ctx.isInActiveChat
+                val mutedHere = isChatMuted(ctx)
 
-                if (leftHostApp || leftActiveChat) {
+                if (leftHostApp || leftActiveChat || mutedHere) {
                     if (overlayHostView != null) {
                         collapsePopup(immediate = true)
                     }
@@ -463,8 +598,11 @@ class FloatingBubbleService : Service() {
             return
         }
         val inPreview = System.currentTimeMillis() < previewUntilMs
+        val isPaused = System.currentTimeMillis() < pausedUntilMs
         val shouldShow = when {
+            isPaused && !inPreview -> false
             inPreview -> true
+            isChatMuted(ctx) -> false
             !cachedPrefs.chatOnlyMode -> true
             !BubbleAccessibilityService.isRunning -> false
             ctx.isInActiveChat && cachedPrefs.enabledChatApps.contains(ctx.appKey) -> true
@@ -579,13 +717,38 @@ class FloatingBubbleService : Service() {
             }
         }
 
+        val dirBadge = TextView(this).apply {
+            text = "MG ⇄  "
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(p.amber)
+            setOnClickListener {
+                if (isDragging || isShowingUndoPill) return@setOnClickListener
+                val current = pillDirectionOverride ?: run {
+                    val mode = BidirectionalLanguageDetector.detect(lastPillSourceText)
+                    if (mode == LanguageMode.ENGLISH) {
+                        TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                    } else {
+                        TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                    }
+                }
+                pillDirectionOverride = if (current == TranslationDirection.FORCE_ENGLISH_TO_MANGLISH) {
+                    TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                } else {
+                    TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                }
+                pillRefreshFlow.value = pillRefreshFlow.value + 1
+            }
+        }
+
         val previewTv = TextView(this).apply {
             typeface = Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTextColor(p.ink)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(185)
+            maxWidth = dp(170)
         }
 
         val setBadge = TextView(this).apply {
@@ -596,17 +759,22 @@ class FloatingBubbleService : Service() {
             setTextColor(p.amber)
         }
 
+        pill.addView(dirBadge)
         pill.addView(previewTv)
         pill.addView(setBadge)
 
         pill.setOnClickListener {
-            if (!isDragging && currentSmartTranslatedText.isNotBlank()) {
+            if (isDragging) return@setOnClickListener
+            if (isShowingUndoPill) {
+                performUndoLastEdit()
+            } else if (currentSmartTranslatedText.isNotBlank()) {
                 applySmartPillText()
             }
         }
 
         handleView = handle
         pillView = pill
+        pillDirTv = dirBadge
         pillTextTv = previewTv
         pillSetTv = setBadge
         bubbleView = container
@@ -769,15 +937,109 @@ class FloatingBubbleService : Service() {
         }
     }
 
+    private fun flashHandleState(state: HandleVisualState, resetMs: Long = 900L) {
+        val handle = handleView ?: return
+        handleResetJob?.cancel()
+        handle.setVisualState(state)
+        if (state != HandleVisualState.LOADING && state != HandleVisualState.IDLE) {
+            handleResetJob = serviceScope.launch {
+                delay(resetMs)
+                handleView?.setVisualState(HandleVisualState.IDLE)
+            }
+        }
+    }
+
     private fun onShortTapBubble() {
         dismissSelectedMessageOverlay(immediate = true)
-        expandMessagesPopup()
+        val ctx = BubbleAccessibilityService.chatContextFlow.value
+        val typed = ctx.inputText.trim()
+        val hasTypedInput = ctx.isInActiveChat &&
+            typed.length >= 2 &&
+            !ChatScreenClassifier.isPlaceholderOrHint(typed) &&
+            !ChatScreenClassifier.isIgnoredMessageText(typed)
+
+        if (cachedPrefs.oneTapAutoEdit && hasTypedInput) {
+            performOneTapAutoEdit(typed)
+        } else {
+            expandMessagesPopup()
+        }
+    }
+
+    private fun performOneTapAutoEdit(originalText: String) {
+        val dir = pillDirectionOverride ?: run {
+            if (BidirectionalLanguageDetector.detect(originalText) == LanguageMode.ENGLISH) {
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+            } else {
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+            }
+        }
+        autoEditJob?.cancel()
+        // Use ready pill/cache translation for instant 0ms in-place edit
+        val instant = when {
+            currentSmartTranslatedText.isNotBlank() &&
+                lastPillSourceText.equals(originalText, ignoreCase = true) &&
+                !currentSmartTranslatedText.equals(originalText, ignoreCase = true) -> currentSmartTranslatedText
+            else -> getCachedTranslation(originalText, dir)
+        }
+        if (instant != null && !instant.equals(originalText, ignoreCase = true)) {
+            val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(instant) ?: false
+            if (ok) {
+                vibrateMs(20)
+                flashHandleState(HandleVisualState.SUCCESS)
+                serviceScope.launch { preferencesRepository.addHistoryEntry(originalText, instant, "EDIT") }
+                showUndoPill(originalText)
+            } else {
+                flashHandleState(HandleVisualState.ERROR)
+                copySafely(instant, BubbleAccessibilityService.CLIPBOARD_LABEL_AUTO_EDIT)
+                Toast.makeText(this, "Copied. Tap input to paste.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        flashHandleState(HandleVisualState.LOADING)
+        autoEditJob = serviceScope.launch {
+            val outerTimeout = if (getActiveApiKeys().size > 1 || getSecondaryApiKeys().isNotEmpty()) 14000L else 7000L
+            val res = withTimeoutOrNull(outerTimeout) {
+                buildEngine().convert(
+                    ConversionRequest(
+                        rawText = originalText,
+                        direction = dir,
+                        preserveChatStyle = cachedPrefs.preserveChatPersonality,
+                        allowAiFallback = cachedPrefs.isAiFallbackEnabled,
+                        timeoutMs = 6000L
+                    )
+                )
+            }
+            if (res is ConversionResult.Success &&
+                res.outputText.isNotBlank() &&
+                !res.outputText.equals(originalText, ignoreCase = true)
+            ) {
+                val out = res.outputText.trim()
+                putCachedTranslation(originalText, out, dir)
+                val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(out) ?: false
+                if (ok) {
+                    vibrateMs(20)
+                    flashHandleState(HandleVisualState.SUCCESS)
+                    preferencesRepository.addHistoryEntry(originalText, out, res.tierUsed.name)
+                    showUndoPill(originalText)
+                } else {
+                    flashHandleState(HandleVisualState.ERROR)
+                    copySafely(out, BubbleAccessibilityService.CLIPBOARD_LABEL_AUTO_EDIT)
+                    Toast.makeText(this@FloatingBubbleService, "Copied. Tap input to paste.", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                flashHandleState(HandleVisualState.ERROR)
+                val msg = if (res is ConversionResult.Failure) summarizeAiError(res.errorMessage) else "No translation"
+                Toast.makeText(this@FloatingBubbleService, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun applyBubbleTheme() {
         val p = palette()
         handleView?.applyPalette(p.handleBg, p.borderStrong, p.ink, p.amber, p.lens, p.ok, p.err)
         pillView?.background = rectDrawable(p.handleBg, p.borderStrong, 1f, 12f)
+        pillDirTv?.setTextColor(p.amber)
         pillTextTv?.setTextColor(p.ink)
         pillSetTv?.setTextColor(p.amber)
     }
@@ -849,42 +1111,118 @@ class FloatingBubbleService : Service() {
         val text = currentSmartTranslatedText
         if (text.isBlank() || ChatScreenClassifier.isPlaceholderOrHint(text)) return
         vibrateMs(20)
+        val raw = BubbleAccessibilityService.chatContextFlow.value.inputText
         val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(text) ?: false
         if (ok) {
-            val raw = BubbleAccessibilityService.chatContextFlow.value.inputText
+            flashHandleState(HandleVisualState.SUCCESS)
             serviceScope.launch { preferencesRepository.addHistoryEntry(raw, text, "PILL") }
-            hidePill()
-            Toast.makeText(this, "Replaced in-place", Toast.LENGTH_SHORT).show()
+            showUndoPill(raw)
         } else {
+            flashHandleState(HandleVisualState.ERROR)
             copySafely(text, BubbleAccessibilityService.CLIPBOARD_LABEL_AUTO_EDIT)
             Toast.makeText(this, "Copied. Tap input to paste.", Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun showUndoPill(originalText: String) {
+        val pill = pillView ?: return
+        val bubble = bubbleView ?: return
+        val params = bubbleParams ?: return
+        val handle = handleView ?: return
+        if (originalText.isBlank()) return
+
+        undoHideJob?.cancel()
+        isShowingUndoPill = true
+        lastUndoOriginalText = originalText
+        pillDirTv?.visibility = View.GONE
+        pillTextTv?.text = "Replaced"
+        pillSetTv?.text = "  UNDO"
+
+        val onRightEdge = cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT
+        arrangePillSide(bubble, handle, pill, onLeft = onRightEdge)
+        pill.animate().cancel()
+        pill.visibility = View.VISIBLE
+        pill.alpha = 1f
+        pill.translationX = 0f
+        pill.scaleX = 1f
+        if (onRightEdge) {
+            bubble.post {
+                val screenW = resources.displayMetrics.widthPixels
+                params.x = (screenW - bubble.width).coerceAtLeast(0)
+                safeUpdateLayout(bubble, params)
+            }
+        }
+        safeUpdateLayout(bubble, params)
+
+        undoHideJob = serviceScope.launch {
+            delay(UNDO_PILL_MS)
+            if (isShowingUndoPill) {
+                isShowingUndoPill = false
+                lastUndoOriginalText = ""
+                hidePill()
+            }
+        }
+    }
+
+    private fun performUndoLastEdit() {
+        val original = lastUndoOriginalText
+        undoHideJob?.cancel()
+        isShowingUndoPill = false
+        lastUndoOriginalText = ""
+        if (original.isNotBlank()) {
+            val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(original) ?: false
+            if (ok) {
+                vibrateMs(18)
+                Toast.makeText(this, "Restored original", Toast.LENGTH_SHORT).show()
+            }
+        }
+        hidePill()
+    }
+
     private fun observeSmartPill() {
         serviceScope.launch {
-            BubbleAccessibilityService.chatContextFlow
-                .map { if (it.isInActiveChat) it.inputText.trim() else "" }
-                .distinctUntilChanged()
+            kotlinx.coroutines.flow.combine(
+                BubbleAccessibilityService.chatContextFlow
+                    .map { if (it.isInActiveChat) it.inputText.trim() else "" }
+                    .distinctUntilChanged(),
+                pillRefreshFlow
+            ) { raw, _ -> raw }
                 .collectLatest { raw ->
+                    if (isShowingUndoPill && raw.isNotBlank() && !raw.equals(lastUndoOriginalText, ignoreCase = true)) {
+                        // Keep the undo pill alive right after replacement
+                        return@collectLatest
+                    }
                     if (!cachedPrefs.smartTypingPillEnabled ||
                         raw.length < 2 ||
                         ChatScreenClassifier.isPlaceholderOrHint(raw) ||
                         ChatScreenClassifier.isIgnoredMessageText(raw) ||
                         overlayHostView != null ||
-                        screenOverlayView != null
+                        screenOverlayView != null ||
+                        isChatMuted(BubbleAccessibilityService.chatContextFlow.value)
                     ) {
-                        hidePill()
+                        pillDirectionOverride = null
+                        if (!isShowingUndoPill) hidePill()
                         return@collectLatest
                     }
 
-                    val enToMg = TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
-                    getCachedTranslation(raw, enToMg)?.let { hit ->
+                    if (!raw.equals(lastPillSourceText, ignoreCase = true)) {
+                        pillDirectionOverride = null
+                    }
+                    lastPillSourceText = raw
+                    val dir = pillDirectionOverride ?: run {
+                        if (BidirectionalLanguageDetector.detect(raw) == LanguageMode.ENGLISH) {
+                            TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                        } else {
+                            TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                        }
+                    }
+
+                    getCachedTranslation(raw, dir)?.let { hit ->
                         if (!hit.equals(raw, ignoreCase = true)) {
                             currentSmartTranslatedText = hit
-                            showPill(hit)
+                            showPill(hit, dir)
                         } else {
-                            hidePill()
+                            if (!isShowingUndoPill) hidePill()
                         }
                         return@collectLatest
                     }
@@ -892,7 +1230,7 @@ class FloatingBubbleService : Service() {
                     val localRes = localEngine.convert(
                         ConversionRequest(
                             rawText = raw,
-                            direction = enToMg,
+                            direction = dir,
                             allowAiFallback = false
                         )
                     )
@@ -901,18 +1239,17 @@ class FloatingBubbleService : Service() {
                         !localRes.outputText.equals(raw, ignoreCase = true)
                     ) {
                         currentSmartTranslatedText = localRes.outputText
-                        showPill(localRes.outputText)
+                        showPill(localRes.outputText, dir)
                     }
 
-                    val activeKeys = getActiveApiKeys()
-                    if (cachedPrefs.isAiFallbackEnabled && activeKeys.isNotEmpty()) {
+                    if (hasAnyActiveAiKey()) {
                         delay(260)
-                        val outerTimeout = if (activeKeys.size > 1) 14000L else 6000L
+                        val outerTimeout = if (getActiveApiKeys().size > 1 || getSecondaryApiKeys().isNotEmpty()) 14000L else 6000L
                         val aiRes = withTimeoutOrNull(outerTimeout) {
                             buildEngine().convert(
                                 ConversionRequest(
                                     rawText = raw,
-                                    direction = enToMg,
+                                    direction = dir,
                                     preserveChatStyle = cachedPrefs.preserveChatPersonality,
                                     allowAiFallback = true,
                                     timeoutMs = 5500L
@@ -923,23 +1260,28 @@ class FloatingBubbleService : Service() {
                             aiRes.outputText.isNotBlank() &&
                             !aiRes.outputText.equals(raw, ignoreCase = true)
                         ) {
-                            putCachedTranslation(raw, aiRes.outputText, enToMg)
+                            putCachedTranslation(raw, aiRes.outputText, dir)
                             currentSmartTranslatedText = aiRes.outputText
-                            showPill(aiRes.outputText)
+                            showPill(aiRes.outputText, dir)
                         }
                     }
                 }
         }
     }
 
-    private fun showPill(text: String) {
+    private fun showPill(text: String, direction: TranslationDirection) {
         val pill = pillView ?: return
         val bubble = bubbleView ?: return
         val params = bubbleParams ?: return
         val handle = handleView ?: return
         if (bubble.visibility != View.VISIBLE) return
 
-        pillTextTv?.text = "MG · $text"
+        isShowingUndoPill = false
+        undoHideJob?.cancel()
+        pillDirTv?.visibility = View.VISIBLE
+        pillDirTv?.text = if (direction == TranslationDirection.FORCE_ENGLISH_TO_MANGLISH) "MG ⇄  " else "EN ⇄  "
+        pillTextTv?.text = text
+        pillSetTv?.text = "  SET"
         val onRightEdge = cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT
         arrangePillSide(bubble, handle, pill, onLeft = onRightEdge)
 
@@ -982,6 +1324,8 @@ class FloatingBubbleService : Service() {
         val params = bubbleParams ?: return
         if (pill.visibility == View.GONE) return
 
+        isShowingUndoPill = false
+        undoHideJob?.cancel()
         currentSmartTranslatedText = ""
         val onRightEdge = cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT
         val shift = if (onRightEdge) dpF(12f) else -dpF(12f)
@@ -1017,6 +1361,8 @@ class FloatingBubbleService : Service() {
                 if (overlayHostView != null ||
                     screenOverlayView != null ||
                     !ctx.isInActiveChat ||
+                    isChatMuted(ctx) ||
+                    System.currentTimeMillis() < pausedUntilMs ||
                     !cachedPrefs.enabledChatApps.contains(ctx.appKey) ||
                     ChatScreenClassifier.isIgnoredMessageText(sel.text) ||
                     ChatScreenClassifier.isTrivialUniversalToken(sel.text)
@@ -1153,7 +1499,11 @@ class FloatingBubbleService : Service() {
         selectedOverlayKey = key
 
         val p = palette()
-        val tag = if (sel.isOutgoing) "You" else "Them"
+        val tag = when {
+            sel.isOutgoing -> "You"
+            !sel.sender.isNullOrBlank() -> sel.sender
+            else -> "Them"
+        }
         selectedOverlayOrigTv?.text = "$tag · ${sel.text}"
         selectedOverlayCopyText = ""
 
@@ -1282,7 +1632,7 @@ class FloatingBubbleService : Service() {
                     return@OnPrimaryClipChangedListener
                 }
 
-                val cleaned = cleanWhatsAppCopiedText(rawClip)
+                val cleaned = ChatTextCleaner.cleanWhatsAppCopiedText(rawClip)
                 if (cleaned.isBlank() ||
                     ChatScreenClassifier.isPlaceholderOrHint(cleaned) ||
                     ChatScreenClassifier.isIgnoredMessageText(cleaned)
@@ -1292,7 +1642,7 @@ class FloatingBubbleService : Service() {
                 lastHandledClipboardText = rawClip
 
                 val clipDir = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
-                val outerTimeout = if (getActiveApiKeys().size > 1) 13000L else 6000L
+                val outerTimeout = if (getActiveApiKeys().size > 1 || getSecondaryApiKeys().isNotEmpty()) 13000L else 6000L
                 serviceScope.launch {
                     val result = withTimeoutOrNull(outerTimeout) {
                         buildEngine().convert(
@@ -1316,13 +1666,6 @@ class FloatingBubbleService : Service() {
             } catch (_: Exception) {}
         }
         clipboard.addPrimaryClipChangedListener(clipboardListener)
-    }
-
-    private fun cleanWhatsAppCopiedText(input: String): String {
-        return input.lines()
-            .map { it.replace(WA_HEADER_REGEX, "").trim() }
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
     }
 
     private fun showClipboardPreviewPill(translatedText: String) {
@@ -1548,7 +1891,7 @@ class FloatingBubbleService : Service() {
                 finalTranslations = initialDisplay
             } else {
                 val aiEnabled = cachedPrefs.isAiFallbackEnabled
-                val hasKey = getActiveApiKeys().isNotEmpty()
+                val hasKey = hasAnyActiveAiKey()
                 val isOnline = NetworkMonitor.isOnline(applicationContext)
                 if (!aiEnabled || !hasKey || !isOnline) {
                     statusTv.text = when {
@@ -1587,8 +1930,13 @@ class FloatingBubbleService : Service() {
             copyAllBtn.visibility = View.VISIBLE
             copyAllBtn.setOnClickListener {
                 val transcript = messages.indices.joinToString("\n") { idx ->
-                    val prefix = if (messages[idx].isOutgoing) "You:" else "Them:"
-                    "$prefix ${finalTranslations.getOrElse(idx) { messages[idx].text }}"
+                    val m = messages[idx]
+                    val prefix = when {
+                        m.isOutgoing -> "You:"
+                        !m.sender.isNullOrBlank() -> "${m.sender}:"
+                        else -> "Them:"
+                    }
+                    "$prefix ${finalTranslations.getOrElse(idx) { m.text }}"
                 }
                 copySafely(transcript, "English")
                 Toast.makeText(this@FloatingBubbleService, "Copied transcript", Toast.LENGTH_SHORT).show()
@@ -1758,7 +2106,9 @@ class FloatingBubbleService : Service() {
         val sheetBundle = createMessagesSheet(
             p = p,
             targetAppName = targetAppName,
-            activeChatTitle = ctx.activeChatTitle
+            activeAppKey = ctx.appKey,
+            activeChatTitle = ctx.activeChatTitle,
+            initialComposerText = ctx.inputText.trim()
         )
 
         val sheet = sheetBundle.sheet
@@ -1878,10 +2228,27 @@ class FloatingBubbleService : Service() {
         val contentBody: LinearLayout
     )
 
+    private fun setPopupFocusable(focusable: Boolean) {
+        val host = overlayHostView ?: return
+        val params = overlayPopupParams ?: return
+        val nextFlags = if (focusable) {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        if (nextFlags != params.flags) {
+            params.flags = nextFlags
+            params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            safeUpdateLayout(host, params)
+        }
+    }
+
     private fun createMessagesSheet(
         p: OverlayPalette,
         targetAppName: String,
-        activeChatTitle: String
+        activeAppKey: String,
+        activeChatTitle: String,
+        initialComposerText: String
     ): HubSheetBundle {
         val bottomPad = navBarBottomPx() + dp(10)
         val sheet = MatrixSheetContainer(this).apply {
@@ -1891,7 +2258,7 @@ class FloatingBubbleService : Service() {
             onDismissRequested = { collapsePopup() }
         }
 
-        // --- HEADER BAR (swipe-down grab pill + title + close) ---
+        // --- HEADER BAR (swipe-down grab pill + title + optional mute + close) ---
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1907,7 +2274,7 @@ class FloatingBubbleService : Service() {
 
         val statusLabel = when {
             !BubbleAccessibilityService.isRunning -> "Accessibility off"
-            activeChatTitle.isNotBlank() -> activeChatTitle.take(22)
+            activeChatTitle.isNotBlank() -> activeChatTitle.take(20)
             else -> targetAppName
         }
 
@@ -1935,12 +2302,43 @@ class FloatingBubbleService : Service() {
         titleCol.addView(brandTv)
         titleCol.addView(ctxTv)
 
+        header.addView(logoView)
+        header.addView(titleCol)
+
+        val currentMuteKey = ChatScreenClassifier.muteKey(activeAppKey, activeChatTitle)
+        if (currentMuteKey.isNotEmpty()) {
+            val muteBtn = TextView(this).apply {
+                text = "MUTE"
+                typeface = Typeface.MONOSPACE
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setTextColor(p.muted)
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = rectDrawable(p.surface, p.border, 1f, 8f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(30)
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    serviceScope.launch {
+                        preferencesRepository.muteChat(currentMuteKey)
+                    }
+                    Toast.makeText(
+                        this@FloatingBubbleService,
+                        "Muted $activeChatTitle · manage in Apps",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    collapsePopup()
+                }
+            }
+            header.addView(muteBtn)
+        }
+
         val closeBtn = makeQuietCloseButton(p) { collapsePopup() }.apply {
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
         }
 
-        header.addView(logoView)
-        header.addView(titleCol)
         header.addView(closeBtn)
         attachSwipeDownDismiss(header, sheet)
         sheet.addView(header)
@@ -1954,7 +2352,36 @@ class FloatingBubbleService : Service() {
         }
         sheet.addView(contentBody)
 
-        // Taller keyboard-deck height now that the Translate tab bar is removed
+        // Compact READ | WRITE mode switcher
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 10f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { bottomMargin = dp(10) }
+        }
+        val tabRead = TextView(this).apply {
+            text = "READ"
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val tabWrite = TextView(this).apply {
+            text = "WRITE"
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        modeRow.addView(tabRead)
+        modeRow.addView(tabWrite)
+        contentBody.addView(modeRow)
+
         val screenH = resources.displayMetrics.heightPixels
         val deckContentH = (screenH * 0.34f).toInt().coerceIn(dp(250), dp(340))
 
@@ -1966,6 +2393,247 @@ class FloatingBubbleService : Service() {
             )
         }
         contentBody.addView(readerContainer)
+
+        // --- WRITE QUICK-REPLY CONTAINER ---
+        val writeContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                deckContentH
+            )
+        }
+        contentBody.addView(writeContainer)
+
+        var writeCasualTone = cachedPrefs.preserveChatPersonality
+        var writeDirection = TranslationDirection.AUTO
+        var writeOutputText = ""
+
+        val writeControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(32)
+            ).apply { bottomMargin = dp(8) }
+        }
+        val toneChip = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 8f)
+            setTextColor(p.ink)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { rightMargin = dp(8) }
+        }
+        val dirChip = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 8f)
+            setTextColor(p.amber)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        writeControlsRow.addView(toneChip)
+        writeControlsRow.addView(dirChip)
+        writeContainer.addView(writeControlsRow)
+
+        val writeInput = EditText(this).apply {
+            hint = "Type reply in English or Manglish..."
+            setHintTextColor(p.muted)
+            setTextColor(p.ink)
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 10f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            maxLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            if (initialComposerText.isNotEmpty() && !ChatScreenClassifier.isPlaceholderOrHint(initialComposerText)) {
+                setText(initialComposerText)
+                setSelection(initialComposerText.length)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(82)
+            ).apply { bottomMargin = dp(8) }
+        }
+        writeContainer.addView(writeInput)
+
+        val writePreviewTv = TextView(this).apply {
+            text = "Translation preview appears here."
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(p.muted)
+            background = rectDrawable(p.surfaceAlt, p.border, 1f, 10f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply { bottomMargin = dp(8) }
+        }
+        writeContainer.addView(writePreviewTv)
+
+        val writeBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40)
+            )
+        }
+        val btnInsert = makeSheetButton("Insert in chat", p, primary = true) {
+            val out = writeOutputText.trim()
+            if (out.isBlank()) return@makeSheetButton
+            val orig = writeInput.text?.toString()?.trim().orEmpty()
+            val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(out) ?: false
+            if (ok) {
+                vibrateMs(20)
+                serviceScope.launch { preferencesRepository.addHistoryEntry(orig, out, "WRITE") }
+                collapsePopup()
+                if (orig.isNotBlank()) showUndoPill(orig)
+            } else {
+                copySafely(out, BubbleAccessibilityService.CLIPBOARD_LABEL_AUTO_EDIT)
+                Toast.makeText(this@FloatingBubbleService, "Copied. Tap input to paste.", Toast.LENGTH_SHORT).show()
+                collapsePopup()
+            }
+        }
+        val btnWriteCopy = makeSheetButton("Copy", p, primary = false) {
+            val out = writeOutputText.trim()
+            if (out.isBlank()) return@makeSheetButton
+            val orig = writeInput.text?.toString()?.trim().orEmpty()
+            copySafely(out, "Manglish")
+            serviceScope.launch { preferencesRepository.addHistoryEntry(orig, out, "WRITE") }
+            Toast.makeText(this@FloatingBubbleService, "Copied", Toast.LENGTH_SHORT).show()
+        }
+        writeBtnRow.addView(btnInsert, LinearLayout.LayoutParams(0, dp(40), 1.35f).apply { rightMargin = dp(8) })
+        writeBtnRow.addView(btnWriteCopy, LinearLayout.LayoutParams(0, dp(40), 0.65f))
+        writeContainer.addView(writeBtnRow)
+
+        fun updateWriteChips() {
+            toneChip.text = if (writeCasualTone) "TONE: CASUAL" else "TONE: POLITE"
+            dirChip.text = when (writeDirection) {
+                TranslationDirection.AUTO -> "DIR: AUTO"
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> "DIR: EN → MG"
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> "DIR: MG → EN"
+            }
+        }
+        updateWriteChips()
+
+        fun scheduleWriteTranslate() {
+            writeTranslationJob?.cancel()
+            val raw = writeInput.text?.toString()?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                writeOutputText = ""
+                writePreviewTv.text = "Translation preview appears here."
+                writePreviewTv.setTextColor(p.muted)
+                return
+            }
+            val effectiveDir = if (writeDirection == TranslationDirection.AUTO) {
+                if (BidirectionalLanguageDetector.detect(raw) == LanguageMode.ENGLISH) {
+                    TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                } else {
+                    TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                }
+            } else {
+                writeDirection
+            }
+            getCachedTranslation(raw, effectiveDir, writeCasualTone)?.let { hit ->
+                writeOutputText = hit
+                writePreviewTv.text = hit
+                writePreviewTv.setTextColor(p.ink)
+                return
+            }
+            writePreviewTv.text = "Translating..."
+            writePreviewTv.setTextColor(p.muted)
+            writeTranslationJob = serviceScope.launch {
+                delay(280)
+                val res = withTimeoutOrNull(12000L) {
+                    buildEngine().convert(
+                        ConversionRequest(
+                            rawText = raw,
+                            direction = effectiveDir,
+                            preserveChatStyle = writeCasualTone,
+                            allowAiFallback = cachedPrefs.isAiFallbackEnabled,
+                            timeoutMs = 7000L
+                        )
+                    )
+                }
+                if (overlayHostView == null) return@launch
+                if (res is ConversionResult.Success && res.outputText.isNotBlank()) {
+                    val out = res.outputText.trim()
+                    putCachedTranslation(raw, out, effectiveDir, writeCasualTone)
+                    writeOutputText = out
+                    writePreviewTv.text = out
+                    writePreviewTv.setTextColor(p.ink)
+                } else {
+                    val err = if (res is ConversionResult.Failure) summarizeAiError(res.errorMessage) else "timed out"
+                    writeOutputText = ""
+                    writePreviewTv.text = "Error: $err"
+                    writePreviewTv.setTextColor(p.err)
+                }
+            }
+        }
+
+        toneChip.setOnClickListener {
+            writeCasualTone = !writeCasualTone
+            updateWriteChips()
+            scheduleWriteTranslate()
+        }
+        dirChip.setOnClickListener {
+            writeDirection = when (writeDirection) {
+                TranslationDirection.AUTO -> TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> TranslationDirection.AUTO
+            }
+            updateWriteChips()
+            scheduleWriteTranslate()
+        }
+        writeInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { scheduleWriteTranslate() }
+        })
+
+        fun selectSheetMode(writeMode: Boolean) {
+            readerContainer.visibility = if (writeMode) View.GONE else View.VISIBLE
+            writeContainer.visibility = if (writeMode) View.VISIBLE else View.GONE
+            if (writeMode) {
+                tabWrite.background = rectDrawable(p.accent, p.accent, 1f, 8f)
+                tabWrite.setTextColor(p.onAccent)
+                tabRead.background = null
+                tabRead.setTextColor(p.muted)
+                setPopupFocusable(true)
+                writeInput.requestFocus()
+                writeInput.post {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(writeInput, InputMethodManager.SHOW_IMPLICIT)
+                }
+                if (writeInput.text?.isNotBlank() == true) scheduleWriteTranslate()
+            } else {
+                tabRead.background = rectDrawable(p.accent, p.accent, 1f, 8f)
+                tabRead.setTextColor(p.onAccent)
+                tabWrite.background = null
+                tabWrite.setTextColor(p.muted)
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(writeInput.windowToken, 0)
+                setPopupFocusable(false)
+            }
+        }
+        tabRead.setOnClickListener { selectSheetMode(false) }
+        tabWrite.setOnClickListener { selectSheetMode(true) }
+        selectSheetMode(false)
 
         val readerTopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2046,7 +2714,11 @@ class FloatingBubbleService : Service() {
                     }
                 }
 
-                val tag = if (item.isOutgoing) "You" else "Them"
+                val tag = when {
+                    item.isOutgoing -> "You"
+                    !item.sender.isNullOrBlank() -> item.sender
+                    else -> "Them"
+                }
                 val origTv = TextView(this@FloatingBubbleService).apply {
                     text = "$tag · ${item.text}"
                     typeface = Typeface.MONOSPACE
@@ -2164,7 +2836,7 @@ class FloatingBubbleService : Service() {
             }
 
             val aiEnabled = cachedPrefs.isAiFallbackEnabled
-            val hasKey = getActiveApiKeys().isNotEmpty()
+            val hasKey = hasAnyActiveAiKey()
             val isOnline = NetworkMonitor.isOnline(applicationContext)
             if (!aiEnabled || !hasKey || !isOnline) {
                 logoView.setLoading(false)
@@ -2381,6 +3053,7 @@ class FloatingBubbleService : Service() {
     private fun collapsePopup(immediate: Boolean = false) {
         batchTranslationJob?.cancel()
         snapshotLoadJob?.cancel()
+        writeTranslationJob?.cancel()
         if (immediate) {
             finishCollapsingHostImmediate()
         }
@@ -2388,6 +3061,9 @@ class FloatingBubbleService : Service() {
         val sheet = overlaySheetView
         val logo = overlayLogoView
         if (isCollapsingPopup && !immediate) return
+
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(host.windowToken, 0)
 
         overlayHostView = null
         overlaySheetView = null
@@ -2453,6 +3129,11 @@ class FloatingBubbleService : Service() {
         super.onDestroy()
         snapAnimator?.cancel()
         previewHideJob?.cancel()
+        pauseResumeJob?.cancel()
+        undoHideJob?.cancel()
+        handleResetJob?.cancel()
+        autoEditJob?.cancel()
+        writeTranslationJob?.cancel()
         batchTranslationJob?.cancel()
         snapshotLoadJob?.cancel()
         selectedTranslationJob?.cancel()

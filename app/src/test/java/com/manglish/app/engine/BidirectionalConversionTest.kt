@@ -85,4 +85,25 @@ class BidirectionalConversionTest {
             assertFalse("Malayalam unicode script forbidden: ${result.outputText}", containsMalayalamUnicode(result.outputText))
         }
     }
+
+    @Test
+    fun testExpandedManglishDetectorAndCustomPhrasesAndTextCleaner() = runBlocking {
+        assertEquals(LanguageMode.MANGLISH, BidirectionalLanguageDetector.detect("njn ippo evdeya"))
+        assertEquals(LanguageMode.MANGLISH, BidirectionalLanguageDetector.detect("appo venda mathi"))
+        assertEquals(LanguageMode.MANGLISH, BidirectionalLanguageDetector.detect("kittiyo mwone"))
+        assertEquals(LanguageMode.ENGLISH, BidirectionalLanguageDetector.detect("I am reaching home now"))
+
+        val customEngine = BidirectionalLocalEngine(
+            customPhrasesProvider = { mapOf("mass vibe" to "legendary energy") }
+        )
+        val res = customEngine.convert(
+            ConversionRequest("mass vibe", direction = TranslationDirection.FORCE_MANGLISH_TO_ENGLISH)
+        ) as ConversionResult.Success
+        assertEquals("legendary energy", res.outputText)
+
+        val cleaned = com.manglish.app.engine.normalizer.ChatTextCleaner.cleanWhatsAppCopiedText(
+            "[12:04 pm, 30/12/2026] Esther: Congratulations Nadia!\n30/12/2026, 12:05 pm - Horgy: Congrats!"
+        )
+        assertEquals("Congratulations Nadia!\nCongrats!", cleaned)
+    }
 }

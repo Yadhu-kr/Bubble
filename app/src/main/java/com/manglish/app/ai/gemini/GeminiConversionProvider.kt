@@ -21,8 +21,10 @@ class GeminiConversionProvider(
     private val defaultApiKey: String? = null
 ) : AiConversionProvider {
 
+    fun activeModelName(): String = (cachedModelName ?: CANDIDATE_MODELS.first()).removePrefix("models/")
+
     override val providerName: String
-        get() = "Google Gemini (${(cachedModelName ?: CANDIDATE_MODELS.first()).removePrefix("models/")})"
+        get() = "Google Gemini (${activeModelName()})"
 
     @Volatile
     override var lastError: String? = null
@@ -224,13 +226,22 @@ class GeminiConversionProvider(
             }
         }
 
-        const val SYSTEM_PROMPT =
-            "You translate between English and Manglish (Malayalam written strictly in Latin/English letters; NEVER output Malayalam Unicode script).\n" +
-            "Rules:\n" +
-            "- Preserve URLs, links, @mentions, emojis, numbers, and punctuation verbatim; never translate links.\n" +
-            "- EN->MG: natural colloquial Manglish (e.g., 'How are you?' -> 'Sughamaano?', 'Did you eat?' -> 'Food kazhicho?').\n" +
-            "- MG->EN: translate Kerala Manglish and mixed Manglish-English into clear, natural English (e.g., 'More than 1 week und' -> 'More than 1 week left', 'Appo website um venam' -> 'Then we need the website too'). If already pure standard English, return it unchanged.\n" +
-            "- Return ONLY the translated text without quotes, notes, or markdown."
+        fun systemPrompt(preserveChatStyle: Boolean): String {
+            val toneRule = if (preserveChatStyle) {
+                "- Tone: keep casual Kerala chat personality, natural slang, abbreviations, and emojis."
+            } else {
+                "- Tone: use clean, polite, neutral phrasing; avoid heavy slang and informal abbreviations."
+            }
+            return "You translate between English and Manglish (Malayalam written strictly in Latin/English letters; NEVER output Malayalam Unicode script).\n" +
+                "Rules:\n" +
+                toneRule + "\n" +
+                "- Preserve URLs, links, @mentions, emojis, numbers, and punctuation verbatim; never translate links.\n" +
+                "- EN->MG: natural Manglish (e.g., 'How are you?' -> 'Sughamaano?', 'Did you eat?' -> 'Food kazhicho?').\n" +
+                "- MG->EN: translate Kerala Manglish and mixed Manglish-English into clear, natural English (e.g., 'More than 1 week und' -> 'More than 1 week left', 'Appo website um venam' -> 'Then we need the website too'). If already pure standard English, return it unchanged.\n" +
+                "- Return ONLY the translated text without quotes, notes, or markdown."
+        }
+
+        val SYSTEM_PROMPT = systemPrompt(preserveChatStyle = true)
     }
 
     override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
@@ -383,7 +394,15 @@ class GeminiConversionProvider(
 
     private fun executeGeminiCall(model: String, key: String, request: ConversionRequest): ConversionResult {
         val formattedUserPrompt = buildPromptWithDirection(request.rawText, request.direction)
-        return executeRawGeminiCall(model, key, formattedUserPrompt, request.timeoutMs, request.rawText, maxOutputTokens = 1024)
+        return executeRawGeminiCall(
+            model = model,
+            key = key,
+            userPrompt = formattedUserPrompt,
+            timeoutMs = request.timeoutMs,
+            originalTextForError = request.rawText,
+            maxOutputTokens = 1024,
+            preserveChatStyle = request.preserveChatStyle
+        )
     }
 
     private fun executeRawGeminiCall(
@@ -394,14 +413,15 @@ class GeminiConversionProvider(
         originalTextForError: String = userPrompt,
         disableThinking: Boolean = shouldMinimizeThinking(model),
         thinkingLevelOverride: String? = null,
-        maxOutputTokens: Int = 2048
+        maxOutputTokens: Int = 2048,
+        preserveChatStyle: Boolean = true
     ): ConversionResult {
         val startTime = System.currentTimeMillis()
         var connection: HttpURLConnection? = null
         try {
             val cleanModel = normalizeModelName(model)
             val modelPath = "models/$cleanModel"
-            val urlString = "https://generativelanguage.googleapis.com/v1beta/$modelPath:generateContent?key=$key"
+            val urlString = "https://generativelanguage.googleapis.com/v1beta/$modelPath:generateContent"
             val url = URL(urlString)
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -409,6 +429,7 @@ class GeminiConversionProvider(
                 readTimeout = timeoutMs.toInt().coerceIn(3000, 12000)
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", key)
             }
 
             val payload = buildRequestPayload(
@@ -416,7 +437,8 @@ class GeminiConversionProvider(
                 disableThinking = disableThinking,
                 model = cleanModel,
                 thinkingLevelOverride = thinkingLevelOverride,
-                maxOutputTokens = maxOutputTokens
+                maxOutputTokens = maxOutputTokens,
+                preserveChatStyle = preserveChatStyle
             )
 
             OutputStreamWriter(connection.outputStream, "UTF-8").use { writer ->
@@ -462,7 +484,8 @@ class GeminiConversionProvider(
                             originalTextForError = originalTextForError,
                             disableThinking = true,
                             thinkingLevelOverride = "LOW",
-                            maxOutputTokens = maxOutputTokens
+                            maxOutputTokens = maxOutputTokens,
+                            preserveChatStyle = preserveChatStyle
                         )
                     } else {
                         executeRawGeminiCall(
@@ -473,7 +496,8 @@ class GeminiConversionProvider(
                             originalTextForError = originalTextForError,
                             disableThinking = false,
                             thinkingLevelOverride = null,
-                            maxOutputTokens = maxOutputTokens
+                            maxOutputTokens = maxOutputTokens,
+                            preserveChatStyle = preserveChatStyle
                         )
                     }
                 }
@@ -556,11 +580,12 @@ class GeminiConversionProvider(
         }
         var connection: HttpURLConnection? = null
         try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$key")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models")
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 4000
+                setRequestProperty("x-goog-api-key", key)
             }
 
             if (connection.responseCode == HttpURLConnection.HTTP_OK) {
@@ -601,12 +626,13 @@ class GeminiConversionProvider(
         disableThinking: Boolean = false,
         model: String = "",
         thinkingLevelOverride: String? = null,
-        maxOutputTokens: Int = 2048
+        maxOutputTokens: Int = 2048,
+        preserveChatStyle: Boolean = true
     ): JSONObject {
         return JSONObject().apply {
             put("systemInstruction", JSONObject().apply {
                 put("parts", JSONArray().apply {
-                    put(JSONObject().apply { put("text", SYSTEM_PROMPT) })
+                    put(JSONObject().apply { put("text", systemPrompt(preserveChatStyle)) })
                 })
             })
             put("contents", JSONArray().apply {

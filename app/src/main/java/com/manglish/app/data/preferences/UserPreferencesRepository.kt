@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.manglish.app.data.security.KeyCipher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -57,7 +58,8 @@ data class UserPreferences(
     val geminiApiKeys: List<String> = emptyList(),
     val groqApiKeys: List<String> = emptyList(),
     val selectedProvider: Provider = Provider.GEMINI,
-    val autoHideOnHomeScreen: Boolean = true,
+    val autoProviderFailover: Boolean = true,
+    val autoStartOnBoot: Boolean = false,
     val bubbleSizeDp: Int = 44,
     val bubbleOpacity: Float = 0.90f,
     val bubbleDockEdge: BubbleDockEdge = BubbleDockEdge.RIGHT,
@@ -69,6 +71,8 @@ data class UserPreferences(
     val smartTypingPillEnabled: Boolean = true,
     val clipboardSnifferEnabled: Boolean = true,
     val enabledChatApps: Set<String> = DEFAULT_ENABLED_CHAT_APPS,
+    val mutedChats: Set<String> = emptySet(),
+    val customPhrases: Map<String, String> = emptyMap(),
     val tuiTheme: TuiThemeMode = TuiThemeMode.OBSIDIAN_AMBER,
     val recentHistory: List<TranslationHistoryEntry> = emptyList()
 ) {
@@ -82,6 +86,16 @@ data class UserPreferences(
         Provider.GROQ -> activeGroqKeys()
         Provider.GEMINI -> activeGeminiKeys()
     }
+
+    fun secondaryProvider(): Provider = when (selectedProvider) {
+        Provider.GEMINI -> Provider.GROQ
+        Provider.GROQ -> Provider.GEMINI
+    }
+
+    fun activeKeysForSecondaryProvider(): List<String> = when (secondaryProvider()) {
+        Provider.GROQ -> activeGroqKeys()
+        Provider.GEMINI -> activeGeminiKeys()
+    }
 }
 
 class UserPreferencesRepository(private val context: Context) {
@@ -90,17 +104,20 @@ class UserPreferencesRepository(private val context: Context) {
         private const val MAX_HISTORY_ENTRIES = 25
         private const val SYNC_PREFS_NAME = "bubble_sync_prefs"
         private const val SYNC_KEY_THEME = "tui_theme_mode"
+        private const val SYNC_KEY_AUTO_START_BOOT = "auto_start_on_boot"
+        private const val SYNC_KEY_WAS_RUNNING = "was_service_running"
 
         private val KEY_AI_FALLBACK = booleanPreferencesKey("ai_fallback_enabled")
         private val KEY_PRESERVE_PERSONALITY = booleanPreferencesKey("preserve_chat_personality")
         private val KEY_CUSTOM_API_KEY = stringPreferencesKey("custom_api_key")
-        private val KEY_AUTO_HIDE_HOME = booleanPreferencesKey("auto_hide_home_screen")
         private val KEY_BUBBLE_SIZE = intPreferencesKey("bubble_size_dp")
         private val KEY_BUBBLE_OPACITY = floatPreferencesKey("bubble_opacity")
         private val KEY_GROQ_API_KEY = stringPreferencesKey("groq_api_key")
         private val KEY_GEMINI_API_KEYS = stringPreferencesKey("gemini_api_keys_json")
         private val KEY_GROQ_API_KEYS = stringPreferencesKey("groq_api_keys_json")
         private val KEY_SELECTED_PROVIDER = stringPreferencesKey("selected_provider")
+        private val KEY_AUTO_PROVIDER_FAILOVER = booleanPreferencesKey("auto_provider_failover")
+        private val KEY_AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
 
         private val KEY_BUBBLE_DOCK_EDGE = stringPreferencesKey("bubble_dock_edge")
         private val KEY_BUBBLE_Y_PERCENT = floatPreferencesKey("bubble_y_percent")
@@ -111,6 +128,8 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_SMART_TYPING_PILL = booleanPreferencesKey("smart_typing_pill_enabled")
         private val KEY_CLIPBOARD_SNIFFER = booleanPreferencesKey("clipboard_sniffer_enabled")
         private val KEY_ENABLED_CHAT_APPS = stringSetPreferencesKey("enabled_chat_apps")
+        private val KEY_MUTED_CHATS = stringSetPreferencesKey("muted_chats")
+        private val KEY_CUSTOM_PHRASES = stringPreferencesKey("custom_phrases_json")
         private val KEY_TUI_THEME = stringPreferencesKey("tui_theme_mode")
         private val KEY_RECENT_HISTORY = stringPreferencesKey("recent_history_json")
 
@@ -120,7 +139,7 @@ class UserPreferencesRepository(private val context: Context) {
                 val arr = JSONArray(json)
                 buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
-                        val key = arr.optString(i, "").trim()
+                        val key = KeyCipher.shared.decrypt(arr.optString(i, "")).trim()
                         if (key.isNotBlank()) add(key)
                     }
                 }.distinct()
@@ -131,8 +150,40 @@ class UserPreferencesRepository(private val context: Context) {
 
         fun serializeKeyList(keys: List<String>): String {
             val arr = JSONArray()
-            keys.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+            keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                .forEach { arr.put(KeyCipher.shared.encrypt(it)) }
             return arr.toString()
+        }
+
+        fun parseCustomPhrases(json: String?): Map<String, String> {
+            if (json.isNullOrBlank()) return emptyMap()
+            return try {
+                val obj = JSONObject(json)
+                val out = linkedMapOf<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim()
+                    val v = obj.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        out[k] = v
+                    }
+                }
+                out
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+
+        fun serializeCustomPhrases(phrases: Map<String, String>): String {
+            val obj = JSONObject()
+            phrases.entries.forEach { (k, v) ->
+                val ck = k.trim()
+                val cv = v.trim()
+                if (ck.isNotBlank() && cv.isNotBlank()) {
+                    obj.put(ck, cv)
+                }
+            }
+            return obj.toString()
         }
 
         fun parseHistory(json: String?): List<TranslationHistoryEntry> {
@@ -192,6 +243,18 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
+    fun isAutoStartOnBootSync(): Boolean = syncPrefs.getBoolean(SYNC_KEY_AUTO_START_BOOT, false)
+
+    fun setAutoStartOnBootSync(enabled: Boolean) {
+        syncPrefs.edit().putBoolean(SYNC_KEY_AUTO_START_BOOT, enabled).apply()
+    }
+
+    fun wasServiceRunningSync(): Boolean = syncPrefs.getBoolean(SYNC_KEY_WAS_RUNNING, false)
+
+    fun setWasServiceRunningSync(running: Boolean) {
+        syncPrefs.edit().putBoolean(SYNC_KEY_WAS_RUNNING, running).apply()
+    }
+
     val userPreferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { preferences ->
         val provider = preferences[KEY_SELECTED_PROVIDER]?.let { raw ->
             runCatching { Provider.valueOf(raw) }.getOrDefault(Provider.GEMINI)
@@ -206,13 +269,18 @@ class UserPreferencesRepository(private val context: Context) {
         } ?: TuiThemeMode.OBSIDIAN_AMBER
         cacheThemeSync(themeMode)
 
-        val legacyGeminiKey = preferences[KEY_CUSTOM_API_KEY] ?: ""
-        val legacyGroqKey = preferences[KEY_GROQ_API_KEY] ?: ""
+        val autoStartOnBoot = preferences[KEY_AUTO_START_ON_BOOT] ?: false
+        if (syncPrefs.getBoolean(SYNC_KEY_AUTO_START_BOOT, false) != autoStartOnBoot) {
+            setAutoStartOnBootSync(autoStartOnBoot)
+        }
+
+        val legacyGeminiKey = KeyCipher.shared.decrypt(preferences[KEY_CUSTOM_API_KEY].orEmpty()).trim()
+        val legacyGroqKey = KeyCipher.shared.decrypt(preferences[KEY_GROQ_API_KEY].orEmpty()).trim()
         val parsedGeminiKeys = parseKeyList(preferences[KEY_GEMINI_API_KEYS]).ifEmpty {
-            if (legacyGeminiKey.isNotBlank()) listOf(legacyGeminiKey.trim()) else emptyList()
+            if (legacyGeminiKey.isNotBlank()) listOf(legacyGeminiKey) else emptyList()
         }
         val parsedGroqKeys = parseKeyList(preferences[KEY_GROQ_API_KEYS]).ifEmpty {
-            if (legacyGroqKey.isNotBlank()) listOf(legacyGroqKey.trim()) else emptyList()
+            if (legacyGroqKey.isNotBlank()) listOf(legacyGroqKey) else emptyList()
         }
 
         UserPreferences(
@@ -223,7 +291,8 @@ class UserPreferencesRepository(private val context: Context) {
             geminiApiKeys = parsedGeminiKeys,
             groqApiKeys = parsedGroqKeys,
             selectedProvider = provider,
-            autoHideOnHomeScreen = preferences[KEY_AUTO_HIDE_HOME] ?: true,
+            autoProviderFailover = preferences[KEY_AUTO_PROVIDER_FAILOVER] ?: true,
+            autoStartOnBoot = autoStartOnBoot,
             bubbleSizeDp = (preferences[KEY_BUBBLE_SIZE] ?: 44).coerceIn(32, 64),
             bubbleOpacity = (preferences[KEY_BUBBLE_OPACITY] ?: 0.90f).coerceIn(0.20f, 1.0f),
             bubbleDockEdge = dockEdge,
@@ -235,6 +304,8 @@ class UserPreferencesRepository(private val context: Context) {
             smartTypingPillEnabled = preferences[KEY_SMART_TYPING_PILL] ?: true,
             clipboardSnifferEnabled = preferences[KEY_CLIPBOARD_SNIFFER] ?: true,
             enabledChatApps = preferences[KEY_ENABLED_CHAT_APPS] ?: DEFAULT_ENABLED_CHAT_APPS,
+            mutedChats = preferences[KEY_MUTED_CHATS] ?: emptySet(),
+            customPhrases = parseCustomPhrases(preferences[KEY_CUSTOM_PHRASES]),
             tuiTheme = themeMode,
             recentHistory = parseHistory(preferences[KEY_RECENT_HISTORY])
         )
@@ -251,7 +322,7 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setCustomApiKey(apiKey: String) {
         val clean = apiKey.trim()
         context.dataStore.edit { prefs ->
-            prefs[KEY_CUSTOM_API_KEY] = clean
+            prefs[KEY_CUSTOM_API_KEY] = KeyCipher.shared.encrypt(clean)
             val existing = parseKeyList(prefs[KEY_GEMINI_API_KEYS]).toMutableList()
             if (clean.isBlank()) {
                 if (existing.isNotEmpty()) existing.removeAt(0)
@@ -267,7 +338,7 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setGroqApiKey(apiKey: String) {
         val clean = apiKey.trim()
         context.dataStore.edit { prefs ->
-            prefs[KEY_GROQ_API_KEY] = clean
+            prefs[KEY_GROQ_API_KEY] = KeyCipher.shared.encrypt(clean)
             val existing = parseKeyList(prefs[KEY_GROQ_API_KEYS]).toMutableList()
             if (clean.isBlank()) {
                 if (existing.isNotEmpty()) existing.removeAt(0)
@@ -284,7 +355,7 @@ class UserPreferencesRepository(private val context: Context) {
         val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         context.dataStore.edit { prefs ->
             prefs[KEY_GEMINI_API_KEYS] = serializeKeyList(clean)
-            prefs[KEY_CUSTOM_API_KEY] = clean.firstOrNull().orEmpty()
+            prefs[KEY_CUSTOM_API_KEY] = KeyCipher.shared.encrypt(clean.firstOrNull().orEmpty())
         }
     }
 
@@ -292,7 +363,7 @@ class UserPreferencesRepository(private val context: Context) {
         val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         context.dataStore.edit { prefs ->
             prefs[KEY_GROQ_API_KEYS] = serializeKeyList(clean)
-            prefs[KEY_GROQ_API_KEY] = clean.firstOrNull().orEmpty()
+            prefs[KEY_GROQ_API_KEY] = KeyCipher.shared.encrypt(clean.firstOrNull().orEmpty())
         }
     }
 
@@ -300,8 +371,13 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[KEY_SELECTED_PROVIDER] = provider.name }
     }
 
-    suspend fun setAutoHideOnHomeScreen(autoHide: Boolean) {
-        context.dataStore.edit { it[KEY_AUTO_HIDE_HOME] = autoHide }
+    suspend fun setAutoProviderFailover(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_AUTO_PROVIDER_FAILOVER] = enabled }
+    }
+
+    suspend fun setAutoStartOnBoot(enabled: Boolean) {
+        setAutoStartOnBootSync(enabled)
+        context.dataStore.edit { it[KEY_AUTO_START_ON_BOOT] = enabled }
     }
 
     suspend fun setBubbleSizeDp(sizeDp: Int) {
@@ -346,6 +422,47 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setEnabledChatApps(apps: Set<String>) {
         context.dataStore.edit { it[KEY_ENABLED_CHAT_APPS] = apps }
+    }
+
+    suspend fun muteChat(muteKey: String) {
+        val clean = muteKey.trim()
+        if (clean.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val next = (prefs[KEY_MUTED_CHATS] ?: emptySet()).toMutableSet()
+            next.add(clean)
+            prefs[KEY_MUTED_CHATS] = next
+        }
+    }
+
+    suspend fun unmuteChat(muteKey: String) {
+        context.dataStore.edit { prefs ->
+            val next = (prefs[KEY_MUTED_CHATS] ?: emptySet()).toMutableSet()
+            next.remove(muteKey)
+            prefs[KEY_MUTED_CHATS] = next
+        }
+    }
+
+    suspend fun clearMutedChats() {
+        context.dataStore.edit { it.remove(KEY_MUTED_CHATS) }
+    }
+
+    suspend fun addCustomPhrase(source: String, target: String) {
+        val cs = source.trim()
+        val ct = target.trim()
+        if (cs.isEmpty() || ct.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val map = parseCustomPhrases(prefs[KEY_CUSTOM_PHRASES]).toMutableMap()
+            map[cs] = ct
+            prefs[KEY_CUSTOM_PHRASES] = serializeCustomPhrases(map)
+        }
+    }
+
+    suspend fun removeCustomPhrase(source: String) {
+        context.dataStore.edit { prefs ->
+            val map = parseCustomPhrases(prefs[KEY_CUSTOM_PHRASES]).toMutableMap()
+            map.remove(source)
+            prefs[KEY_CUSTOM_PHRASES] = serializeCustomPhrases(map)
+        }
     }
 
     suspend fun setTuiTheme(mode: TuiThemeMode) {

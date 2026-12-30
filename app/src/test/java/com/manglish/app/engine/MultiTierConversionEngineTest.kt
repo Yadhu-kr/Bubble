@@ -336,4 +336,113 @@ class MultiTierConversionEngineTest {
         assertEquals("t1", seenKeysTimeout[0])
         assertTrue(seenKeysTimeout[1] == "t2" || seenKeysTimeout[1] == "t3")
     }
+
+    @Test
+    fun `convert fails over from primary provider to secondary fallback provider`() = runBlocking {
+        val primary = object : AiConversionProvider {
+            override val providerName = "GeminiFail"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult =
+                ConversionResult.Failure(request.rawText, "Gemini API Error (429): quota exceeded")
+        }
+        val secondary = object : AiConversionProvider {
+            override val providerName = "GroqBackup"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult =
+                ConversionResult.Success("Njan ippol varam", EngineTier.AI_GROQ, 42L)
+        }
+
+        val engine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = primary,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("gem-1") },
+            fallbackAiProvider = secondary,
+            fallbackApiKeysProvider = { listOf("groq-1") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+
+        val res = engine.convert(ConversionRequest(rawText = "i am heading out right now"))
+        assertTrue(res is ConversionResult.Success)
+        val ok = res as ConversionResult.Success
+        assertEquals(EngineTier.AI_GROQ, ok.tierUsed)
+        assertEquals("Njan ippol varam", ok.outputText)
+    }
+
+    @Test
+    fun `convert retries once when AI leaks Malayalam Unicode and rejects if still Malayalam`() = runBlocking {
+        var calls = 0
+        val leakyThenClean = object : AiConversionProvider {
+            override val providerName = "LeakyThenClean"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
+                calls++
+                return if (calls == 1) {
+                    ConversionResult.Success("സുഖമാണോ?", EngineTier.AI_GEMINI, 10L)
+                } else {
+                    ConversionResult.Success("Sughamaano?", EngineTier.AI_GEMINI, 10L)
+                }
+            }
+        }
+        val engine1 = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = leakyThenClean,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("k1") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+        val res1 = engine1.convert(ConversionRequest(rawText = "how is everything going today"))
+        assertTrue(res1 is ConversionResult.Success)
+        assertEquals("Sughamaano?", (res1 as ConversionResult.Success).outputText)
+        assertEquals(2, calls)
+
+        val alwaysMalayalam = object : AiConversionProvider {
+            override val providerName = "AlwaysMl"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult =
+                ConversionResult.Success("സുഖമാണോ?", EngineTier.AI_GEMINI, 10L)
+        }
+        val engine2 = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = alwaysMalayalam,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("k1") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+        val res2 = engine2.convert(ConversionRequest(rawText = "quantum mechanics lecture rescheduled"))
+        assertTrue(res2 is ConversionResult.Failure)
+        assertTrue((res2 as ConversionResult.Failure).errorMessage.contains("Malayalam"))
+    }
+
+    @Test
+    fun `convertBatchWithStatus rejects batch containing Malayalam script and fails over to secondary`() = runBlocking {
+        val mlBatch = object : AiConversionProvider {
+            override val providerName = "MlBatch"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?) =
+                ConversionResult.Failure(request.rawText, "unused")
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ) = listOf("സുഖമാണോ")
+        }
+        val cleanBackup = object : AiConversionProvider {
+            override val providerName = "CleanBackup"
+            override suspend fun convert(request: ConversionRequest, apiKey: String?) =
+                ConversionResult.Failure(request.rawText, "unused")
+            override suspend fun convertBatch(
+                messages: List<String>,
+                direction: com.manglish.app.domain.model.TranslationDirection,
+                apiKey: String?
+            ) = listOf("Are you doing well?")
+        }
+        val engine = MultiTierConversionEngine(
+            localEngine = localEngine,
+            aiProvider = mlBatch,
+            isNetworkOnlineProvider = { true },
+            apiKeysProvider = { listOf("k1") },
+            fallbackAiProvider = cleanBackup,
+            fallbackApiKeysProvider = { listOf("k2") },
+            keyPool = com.manglish.app.domain.engine.ApiKeyPool()
+        )
+        val out = engine.convertBatchWithStatus(listOf("sughamaano bro"))
+        assertTrue(out.usedAi)
+        assertEquals(listOf("Are you doing well?"), out.translations)
+    }
 }

@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.sp
 import com.manglish.app.data.preferences.UserPreferences
 import com.manglish.app.data.preferences.UserPreferencesRepository
 import com.manglish.app.system.accessibility.ChatScreenClassifier
+import com.manglish.app.ui.components.DottedLeaderRow
 import com.manglish.app.ui.components.DottedLeaderToggleRow
 import com.manglish.app.ui.components.MatrixSectionLabel
 import com.manglish.app.ui.components.SegmentedMeterBar
@@ -105,6 +106,37 @@ fun AppsScreen(
                     HorizontalDivider(thickness = 1.dp, color = p.border)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+
+        if (prefs.mutedChats.isNotEmpty()) {
+            item(key = "muted_chats") {
+                val sortedMuted = prefs.mutedChats.sorted()
+                Column {
+                    MatrixSectionLabel(
+                        text = "MUTED CHATS",
+                        trailing = "CLEAR ALL",
+                        onTrailingClick = {
+                            scope.launch { preferencesRepository.clearMutedChats() }
+                        }
+                    )
+                    sortedMuted.forEach { muteKey ->
+                        val appKey = muteKey.substringBefore("|", "")
+                        val chatTitle = muteKey.substringAfter("|", muteKey)
+                        val appLabel = ChatScreenClassifier.APP_DISPLAY_NAMES[appKey] ?: appKey.uppercase()
+                        DottedLeaderRow(
+                            label = chatTitle,
+                            value = "UNMUTE",
+                            valueColor = p.warn,
+                            subtitle = appLabel,
+                            onClick = {
+                                scope.launch { preferencesRepository.unmuteChat(muteKey) }
+                            }
+                        )
+                        HorizontalDivider(thickness = 1.dp, color = p.border)
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
             }
         }
     }

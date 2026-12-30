@@ -8,6 +8,8 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import com.manglish.app.R
 import com.manglish.app.ai.gemini.GeminiConversionProvider
+import com.manglish.app.ai.groq.GroqConversionProvider
+import com.manglish.app.data.preferences.Provider
 import com.manglish.app.data.preferences.UserPreferencesRepository
 import com.manglish.app.domain.engine.MultiTierConversionEngine
 import com.manglish.app.domain.model.ConversionResult
@@ -21,8 +23,8 @@ import kotlinx.coroutines.launch
 class ProcessTextActivity : ComponentActivity() {
 
     private val preferencesRepository by lazy { UserPreferencesRepository(applicationContext) }
-    private val localEngine by lazy { BidirectionalLocalEngine() }
-    private val aiProvider by lazy { GeminiConversionProvider() }
+    private val geminiProvider by lazy { GeminiConversionProvider() }
+    private val groqProvider by lazy { GroqConversionProvider() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,15 +39,32 @@ class ProcessTextActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val userPrefs = preferencesRepository.userPreferencesFlow.first()
-            val activeAiProvider = when (userPrefs.selectedProvider) {
-                com.manglish.app.data.preferences.Provider.GROQ -> com.manglish.app.ai.groq.GroqConversionProvider()
-                else -> GeminiConversionProvider()
+            val localEngine = BidirectionalLocalEngine(
+                customPhrasesProvider = { userPrefs.customPhrases }
+            )
+            val primaryProvider = when (userPrefs.selectedProvider) {
+                Provider.GROQ -> groqProvider
+                Provider.GEMINI -> geminiProvider
+            }
+            val secondaryProvider = if (userPrefs.autoProviderFailover) {
+                when (userPrefs.selectedProvider) {
+                    Provider.GROQ -> geminiProvider
+                    Provider.GEMINI -> groqProvider
+                }
+            } else {
+                null
             }
             val multiTierEngine = MultiTierConversionEngine(
                 localEngine = localEngine,
-                aiProvider = activeAiProvider,
+                aiProvider = primaryProvider,
                 isNetworkOnlineProvider = { NetworkMonitor.isOnline(applicationContext) },
-                apiKeysProvider = { userPrefs.activeKeysForSelectedProvider() }
+                apiKeysProvider = { userPrefs.activeKeysForSelectedProvider() },
+                fallbackAiProvider = secondaryProvider,
+                fallbackApiKeysProvider = if (secondaryProvider != null) {
+                    { userPrefs.activeKeysForSecondaryProvider() }
+                } else {
+                    null
+                }
             )
 
             val useCase = ConvertTextUseCase(conversionEngine = multiTierEngine)
@@ -57,7 +76,16 @@ class ProcessTextActivity : ComponentActivity() {
             )
 
             val outputText = when (result) {
-                is ConversionResult.Success -> result.outputText
+                is ConversionResult.Success -> {
+                    if (result.outputText.trim() != rawText.trim()) {
+                        preferencesRepository.addHistoryEntry(
+                            source = rawText,
+                            target = result.outputText,
+                            tier = result.tierUsed.name
+                        )
+                    }
+                    result.outputText
+                }
                 is ConversionResult.Failure -> result.originalText
             }
 

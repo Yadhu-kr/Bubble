@@ -30,13 +30,22 @@ class GroqConversionProvider : AiConversionProvider {
         private const val MODEL = "llama-3.3-70b-versatile"
         private const val FALLBACK_MODEL = "llama-3.1-8b-instant"
 
-        const val SYSTEM_PROMPT =
-            "You translate between English and Manglish (Malayalam written strictly in Latin/English letters; NEVER output Malayalam Unicode script).\n" +
-            "Rules:\n" +
-            "- Preserve URLs, links, @mentions, emojis, numbers, and punctuation verbatim; never translate links.\n" +
-            "- EN->MG: natural colloquial Manglish (e.g., 'How are you?' -> 'Sughamaano?', 'Did you eat?' -> 'Food kazhicho?').\n" +
-            "- MG->EN: translate Kerala Manglish and mixed Manglish-English into clear, natural English (e.g., 'More than 1 week und' -> 'More than 1 week left', 'Appo website um venam' -> 'Then we need the website too'). If already pure standard English, return it unchanged.\n" +
-            "- Return ONLY the translated text without quotes, notes, or markdown."
+        fun systemPrompt(preserveChatStyle: Boolean): String {
+            val toneRule = if (preserveChatStyle) {
+                "- Tone: keep casual Kerala chat personality, natural slang, abbreviations, and emojis."
+            } else {
+                "- Tone: use clean, polite, neutral phrasing; avoid heavy slang and informal abbreviations."
+            }
+            return "You translate between English and Manglish (Malayalam written strictly in Latin/English letters; NEVER output Malayalam Unicode script).\n" +
+                "Rules:\n" +
+                toneRule + "\n" +
+                "- Preserve URLs, links, @mentions, emojis, numbers, and punctuation verbatim; never translate links.\n" +
+                "- EN->MG: natural Manglish (e.g., 'How are you?' -> 'Sughamaano?', 'Did you eat?' -> 'Food kazhicho?').\n" +
+                "- MG->EN: translate Kerala Manglish and mixed Manglish-English into clear, natural English (e.g., 'More than 1 week und' -> 'More than 1 week left', 'Appo website um venam' -> 'Then we need the website too'). If already pure standard English, return it unchanged.\n" +
+                "- Return ONLY the translated text without quotes, notes, or markdown."
+        }
+
+        val SYSTEM_PROMPT = systemPrompt(preserveChatStyle = true)
     }
 
     override suspend fun convert(request: ConversionRequest, apiKey: String?): ConversionResult {
@@ -116,7 +125,13 @@ class GroqConversionProvider : AiConversionProvider {
 
     private fun executeGroqCall(apiKey: String, request: ConversionRequest): ConversionResult {
         val userPrompt = buildPromptWithDirection(request.rawText, request.direction)
-        return executeRawGroqCall(apiKey, userPrompt, request.timeoutMs, request.rawText)
+        return executeRawGroqCall(
+            apiKey = apiKey,
+            userPrompt = userPrompt,
+            timeoutMs = request.timeoutMs,
+            originalTextForError = request.rawText,
+            preserveChatStyle = request.preserveChatStyle
+        )
     }
 
     private fun executeRawGroqCall(
@@ -124,7 +139,8 @@ class GroqConversionProvider : AiConversionProvider {
         userPrompt: String,
         timeoutMs: Long,
         originalTextForError: String = userPrompt,
-        model: String = MODEL
+        model: String = MODEL,
+        preserveChatStyle: Boolean = true
     ): ConversionResult {
         val startTime = System.currentTimeMillis()
         var connection: HttpURLConnection? = null
@@ -139,7 +155,11 @@ class GroqConversionProvider : AiConversionProvider {
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
 
-            val payload = buildRequestPayload(userPrompt, model = model)
+            val payload = buildRequestPayload(
+                userMessage = userPrompt,
+                model = model,
+                preserveChatStyle = preserveChatStyle
+            )
 
             OutputStreamWriter(connection.outputStream, "UTF-8").use { writer ->
                 writer.write(payload.toString())
@@ -242,13 +262,17 @@ class GroqConversionProvider : AiConversionProvider {
         }
     }
 
-    private fun buildRequestPayload(userMessage: String, model: String = MODEL): JSONObject {
+    private fun buildRequestPayload(
+        userMessage: String,
+        model: String = MODEL,
+        preserveChatStyle: Boolean = true
+    ): JSONObject {
         return JSONObject().apply {
             put("model", model)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system")
-                    put("content", SYSTEM_PROMPT)
+                    put("content", systemPrompt(preserveChatStyle))
                 })
                 put(JSONObject().apply {
                     put("role", "user")

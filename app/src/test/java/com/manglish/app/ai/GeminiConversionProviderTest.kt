@@ -242,4 +242,21 @@ class GeminiConversionProviderTest {
         assertEquals(0, tc25.getInt("thinkingBudget"))
         assertTrue(!tc25.has("thinkingLevel"))
     }
+
+    @Test
+    fun `buildRequestPayload switches system prompt tone based on preserveChatStyle`() {
+        val casual = provider.buildRequestPayload("Hello", preserveChatStyle = true)
+            .getJSONObject("systemInstruction")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+        val polite = provider.buildRequestPayload("Hello", preserveChatStyle = false)
+            .getJSONObject("systemInstruction")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+        assertTrue(casual.contains("casual", ignoreCase = true))
+        assertTrue(polite.contains("polite", ignoreCase = true))
+        assertTrue(provider.activeModelName().isNotBlank())
+    }
 }

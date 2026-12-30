@@ -128,6 +128,23 @@ class ApiKeyPool(
         preferredKey = key
     }
 
+    data class KeyPoolHealth(
+        val total: Int,
+        val healthy: Int,
+        val coolingDown: Int
+    )
+
+    fun getHealthSummary(keys: List<String>): KeyPoolHealth {
+        val distinctKeys = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val now = clockMs()
+        val cooling = distinctKeys.count { (cooldownUntilMs[it] ?: 0L) > now }
+        return KeyPoolHealth(
+            total = distinctKeys.size,
+            healthy = (distinctKeys.size - cooling).coerceAtLeast(0),
+            coolingDown = cooling
+        )
+    }
+
     fun clearCooldowns() {
         cooldownUntilMs.clear()
         synchronized(cursorLock) {

@@ -1,5 +1,6 @@
 package com.manglish.app.system.qs
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -75,7 +76,7 @@ class BubbleTileService : TileService() {
         super.onClick()
         val isRunning = FloatingBubbleService.isRunning.value
         if (isRunning) {
-            stopService(Intent(this, FloatingBubbleService::class.java))
+            FloatingBubbleService.stopUserRequested(this)
             syncTileState(isRunningOverride = false)
             return
         }
@@ -116,6 +117,7 @@ class BubbleTileService : TileService() {
                 startActivityAndCollapse(pendingIntent)
             } else {
                 @Suppress("DEPRECATION")
+                @SuppressLint("StartActivityAndCollapseDeprecated")
                 startActivityAndCollapse(intent)
             }
         }

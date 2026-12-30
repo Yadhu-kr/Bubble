@@ -54,7 +54,3 @@ val ParchmentMatrixPalette = TuiPalette(
     warn = Color(0xFFA16614),
     err = Color(0xFFB8392E)
 )
-
-// Backwards-compatible aliases mapped to the new Espresso / Parchment Matrix palettes
-val ObsidianAmberPalette = EspressoMatrixPalette
-val PaperInkPalette = ParchmentMatrixPalette

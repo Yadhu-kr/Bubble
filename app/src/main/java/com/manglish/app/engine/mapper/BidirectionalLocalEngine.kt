@@ -10,7 +10,9 @@ import com.manglish.app.domain.model.TranslationDirection
 import com.manglish.app.engine.normalizer.TextNormalizer
 import com.manglish.app.engine.normalizer.TokenType
 
-class BidirectionalLocalEngine : ConversionEngine {
+class BidirectionalLocalEngine(
+    private val customPhrasesProvider: () -> Map<String, String> = { emptyMap() }
+) : ConversionEngine {
 
     override val tier: EngineTier = EngineTier.LOCAL_DETERMINISTIC
 
@@ -37,12 +39,36 @@ class BidirectionalLocalEngine : ConversionEngine {
         )
     }
 
+    private fun lookupNormalized(
+        cleanKey: String,
+        builtIn: Map<String, String>
+    ): String? {
+        val custom = customPhrasesProvider()
+        for ((k, v) in custom) {
+            if (k.trim().lowercase().replace("[^a-z\\s']".toRegex(), "").trim() == cleanKey && v.isNotBlank()) {
+                return v.trim()
+            }
+        }
+        return builtIn[cleanKey]
+    }
+
+    private fun lookupReverseNormalized(cleanKey: String): String? {
+        val custom = customPhrasesProvider()
+        for ((k, v) in custom) {
+            if (v.trim().lowercase().replace("[^a-z\\s']".toRegex(), "").trim() == cleanKey && k.isNotBlank()) {
+                return k.trim()
+            }
+        }
+        return null
+    }
+
     fun translateEnglishToManglish(input: String): String {
         val normalized = input.trim()
         val clean = normalized.lowercase().replace("[^a-z\\s']".toRegex(), "").trim()
 
-        // 1. Direct phrase lookup
-        val phraseMatch = BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES[clean]
+        // 1. Custom phrase or direct dictionary lookup
+        val phraseMatch = lookupNormalized(clean, BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES)
+            ?: lookupReverseNormalized(clean)
         if (phraseMatch != null) {
             return preserveTrailingPunctuationAndEmojis(normalized, phraseMatch)
         }
@@ -55,7 +81,8 @@ class BidirectionalLocalEngine : ConversionEngine {
             when (token.type) {
                 TokenType.WORD -> {
                     val wordLower = token.text.lowercase()
-                    val mapped = BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES[wordLower] ?: token.text
+                    val mapped = lookupNormalized(wordLower, BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES)
+                        ?: token.text
                     sb.append(mapped)
                 }
                 TokenType.EMOJI,
@@ -73,8 +100,9 @@ class BidirectionalLocalEngine : ConversionEngine {
         val normalized = input.trim()
         val clean = normalized.lowercase().replace("[^a-z\\s']".toRegex(), "").trim()
 
-        // 1. Direct phrase lookup
-        val phraseMatch = BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES[clean]
+        // 1. Custom phrase or direct dictionary lookup
+        val phraseMatch = lookupNormalized(clean, BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES)
+            ?: lookupReverseNormalized(clean)
         if (phraseMatch != null) {
             return preserveTrailingPunctuationAndEmojis(normalized, phraseMatch)
         }
@@ -87,7 +115,8 @@ class BidirectionalLocalEngine : ConversionEngine {
             when (token.type) {
                 TokenType.WORD -> {
                     val wordLower = token.text.lowercase()
-                    val mapped = BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES[wordLower] ?: token.text
+                    val mapped = lookupNormalized(wordLower, BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES)
+                        ?: token.text
                     sb.append(mapped)
                 }
                 TokenType.EMOJI,

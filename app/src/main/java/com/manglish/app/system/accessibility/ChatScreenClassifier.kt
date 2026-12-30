@@ -89,6 +89,13 @@ object ChatScreenClassifier {
         return APP_DISPLAY_NAMES[key] ?: "Chat"
     }
 
+    fun muteKey(appKey: String, chatTitle: String): String {
+        val cleanTitle = chatTitle.trim()
+        val cleanApp = appKey.trim().lowercase()
+        if (cleanApp.isEmpty() || cleanTitle.isEmpty()) return ""
+        return "$cleanApp|$cleanTitle"
+    }
+
     fun isComposerNode(pkg: String, node: EditableNodeSignal): Boolean {
         if (!node.isEditable) return false
 

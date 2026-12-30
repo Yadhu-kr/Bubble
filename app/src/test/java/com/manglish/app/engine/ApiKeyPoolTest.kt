@@ -74,5 +74,24 @@ class ApiKeyPoolTest {
         assertEquals(listOf("gem-1", "gem-2", "gem-legacy"), prefs.activeGeminiKeys())
         assertEquals(listOf("groq-legacy"), prefs.activeGroqKeys())
         assertEquals(listOf("gem-1", "gem-2", "gem-legacy"), prefs.activeKeysForSelectedProvider())
+        assertEquals(Provider.GROQ, prefs.secondaryProvider())
+        assertEquals(listOf("groq-legacy"), prefs.activeKeysForSecondaryProvider())
+    }
+
+    @Test
+    fun `getHealthSummary accurately counts healthy and cooling keys`() {
+        var now = 10_000L
+        val pool = ApiKeyPool(clockMs = { now })
+        val keys = listOf("a", "b", "c")
+        pool.recordFailure("b", "429 quota exceeded")
+        val h1 = pool.getHealthSummary(keys)
+        assertEquals(3, h1.total)
+        assertEquals(2, h1.healthy)
+        assertEquals(1, h1.coolingDown)
+
+        now += 61_000L
+        val h2 = pool.getHealthSummary(keys)
+        assertEquals(3, h2.healthy)
+        assertEquals(0, h2.coolingDown)
     }
 }

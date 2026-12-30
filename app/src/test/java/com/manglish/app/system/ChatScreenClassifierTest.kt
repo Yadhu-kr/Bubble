@@ -362,4 +362,11 @@ class ChatScreenClassifierTest {
         assertTrue(ChatScreenClassifier.isIgnoredMessageText("Tap here for contact info"))
         assertTrue(ChatScreenClassifier.isIgnoredMessageText("Last seen today at 5:30 pm"))
     }
+
+    @Test
+    fun `muteKey formats app and chat title consistently and rejects blanks`() {
+        assertEquals("whatsapp|CSE B 23-27", ChatScreenClassifier.muteKey("WhatsApp", " CSE B 23-27 "))
+        assertEquals("", ChatScreenClassifier.muteKey("whatsapp", "   "))
+        assertEquals("", ChatScreenClassifier.muteKey("", "Friends"))
+    }
 }

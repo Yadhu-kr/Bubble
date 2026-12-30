@@ -36,7 +36,23 @@ object BidirectionalLanguageDetector {
         "cheythu", "cheyyam", "cheyyunne", "kandu", "kaanam", "kando",
         "ariyo", "ariyam", "ariyilla", "kazhinju", "kazhicho",
         "innu", "naale", "innale", "ippol", "eppol", "appol",
-        "athukondu", "athinu", "ithinu", "veettil", "sneham", "shari"
+        "athukondu", "athinu", "ithinu", "veettil", "sneham", "shari",
+        // High-frequency Kerala chat shorthand & colloquial spellings
+        "njn", "evde", "ivde", "avde", "appo", "ippo", "okke", "oke",
+        "venda", "venam", "mathi", "madi", "kitti", "kittiyo",
+        "poda", "podi", "mwone", "mwonu", "chechi", "chetta", "chettan",
+        "kollam", "kalip", "enthaada", "enthaadi", "enthada", "enthadi",
+        "athaan", "athaanu", "ithaan", "ithaanu", "aayirunnu", "aayirunne",
+        "poyallo", "vanno", "urango", "urangu", "urangiyo",
+        "para", "paranjille", "kettilla", "kandilla", "kanditt", "kandittu",
+        "thanne", "pinne", "enna", "ennu", "nammak", "namak", "ningalk",
+        "avaru", "ivaru", "kure", "kore", "valare", "kurach", "korach",
+        "ellam", "onnum", "aaru", "aara", "eppo", "engane", "enthina",
+        "kuzhappam", "kuzhappamilla", "sheri", "sari", "seri",
+        "aliya", "aliyan", "aliyo", "machu", "macha", "eda", "edi",
+        "mone", "mole", "kidu", "kidilan", "shokam", "thepp", "theppu",
+        "thallu", "thallathe", "pattilla", "patto", "parayalle", "nokkatte",
+        "nokkikko", "vilikku", "vilikkam", "vilicho", "sathyam", "ponno"
     )
 
     fun detect(text: String): LanguageMode {
@@ -59,7 +75,9 @@ object BidirectionalLanguageDetector {
             }
             // Heuristic suffixes for Manglish verbs/adverbs
             if (word.endsWith("unnu") || word.endsWith("unne") || word.endsWith("ittilla") ||
-                word.endsWith("aano") || word.endsWith("alle") || word.endsWith("undo") || word.endsWith("aanu")) {
+                word.endsWith("aano") || word.endsWith("alle") || word.endsWith("undo") ||
+                word.endsWith("aanu") || word.endsWith("allo") || word.endsWith("illa") ||
+                word.endsWith("aayi") || word.endsWith("oode") || word.endsWith("kkam")) {
                 manglishScore += 3
             }
             // Heuristic English endings

@@ -2,6 +2,7 @@ package com.manglish.app.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -52,11 +53,13 @@ import com.manglish.app.engine.mapper.BidirectionalDictionary
 import com.manglish.app.engine.mapper.BidirectionalLocalEngine
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
+import com.manglish.app.engine.normalizer.ChatTextCleaner
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.system.network.NetworkMonitor
 import com.manglish.app.ui.components.DottedLeaderRow
 import com.manglish.app.ui.components.MatrixActionButton
 import com.manglish.app.ui.components.MatrixSectionLabel
+import com.manglish.app.ui.components.MatrixSegmentedChoice
 import com.manglish.app.ui.components.MatrixSubScreenHeader
 import com.manglish.app.ui.components.ReticleViewport
 import com.manglish.app.ui.theme.TuiTheme
@@ -82,21 +85,27 @@ fun TranslateScreen(
     var latencyMs by remember { mutableLongStateOf(0L) }
     var tierLabel by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
+    var isTranslating by remember { mutableStateOf(false) }
+    var direction by remember { mutableStateOf(TranslationDirection.AUTO) }
 
-    val phraseCount = remember {
+    val phraseCount = remember(prefs.customPhrases) {
         BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES.size +
-            BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES.size
+            BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES.size +
+            prefs.customPhrases.size
     }
 
     LaunchedEffect(
         inputText,
+        direction,
         prefs.isAiFallbackEnabled,
         prefs.preserveChatPersonality,
         prefs.selectedProvider,
+        prefs.autoProviderFailover,
         prefs.customApiKey,
         prefs.groqApiKey,
         prefs.geminiApiKeys,
-        prefs.groqApiKeys
+        prefs.groqApiKeys,
+        prefs.customPhrases
     ) {
         val raw = inputText.trim()
         if (raw.isEmpty()) {
@@ -104,8 +113,10 @@ fun TranslateScreen(
             latencyMs = 0L
             tierLabel = ""
             isError = false
+            isTranslating = false
             return@LaunchedEffect
         }
+        isTranslating = true
         delay(280)
         val activeProvider = if (!prefs.isAiFallbackEnabled) {
             null
@@ -113,19 +124,32 @@ fun TranslateScreen(
             Provider.GROQ -> groqProvider
             Provider.GEMINI -> geminiProvider
         }
+        val secondaryProvider = if (!prefs.isAiFallbackEnabled || !prefs.autoProviderFailover) {
+            null
+        } else when (prefs.secondaryProvider()) {
+            Provider.GROQ -> groqProvider
+            Provider.GEMINI -> geminiProvider
+        }
         val engine = MultiTierConversionEngine(
             localEngine = localEngine,
             aiProvider = activeProvider,
             isNetworkOnlineProvider = { NetworkMonitor.isOnline(context) },
-            apiKeysProvider = { prefs.activeKeysForSelectedProvider() }
+            apiKeysProvider = { prefs.activeKeysForSelectedProvider() },
+            fallbackAiProvider = secondaryProvider,
+            fallbackApiKeysProvider = if (secondaryProvider != null) {
+                { prefs.activeKeysForSecondaryProvider() }
+            } else {
+                null
+            }
         )
         val useCase = ConvertTextUseCase(conversionEngine = engine)
         val result = useCase(
             rawText = raw,
-            direction = TranslationDirection.AUTO,
+            direction = direction,
             preserveChatStyle = prefs.preserveChatPersonality,
             allowAiFallback = prefs.isAiFallbackEnabled
         )
+        isTranslating = false
         when (result) {
             is ConversionResult.Success -> {
                 outputText = result.outputText
@@ -136,6 +160,9 @@ fun TranslateScreen(
                     else -> "LOCAL"
                 }
                 isError = false
+                if (result.outputText.trim() != raw) {
+                    preferencesRepository.addHistoryEntry(raw, result.outputText, tierLabel)
+                }
             }
             is ConversionResult.Failure -> {
                 outputText = result.errorMessage.ifBlank { result.originalText }
@@ -153,10 +180,24 @@ fun TranslateScreen(
     ) {
         item(key = "input_canvas") {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                MatrixSegmentedChoice(
+                    options = listOf(
+                        TranslationDirection.AUTO to "AUTO",
+                        TranslationDirection.FORCE_ENGLISH_TO_MANGLISH to "EN → MG",
+                        TranslationDirection.FORCE_MANGLISH_TO_ENGLISH to "MG → EN"
+                    ),
+                    selected = direction,
+                    onSelect = { direction = it }
+                )
+
                 ReticleViewport(
                     modifier = Modifier.defaultMinSize(minHeight = 140.dp),
                     captionLines = listOf(
-                        if (tierLabel.isNotEmpty()) "${latencyMs} MS · $tierLabel" else "MANGLISH <> ENGLISH"
+                        when {
+                            isTranslating -> "TRANSLATING..."
+                            tierLabel.isNotEmpty() -> "${latencyMs} MS · $tierLabel"
+                            else -> "MANGLISH <> ENGLISH"
+                        }
                     )
                 ) {
                     Column(
@@ -192,7 +233,11 @@ fun TranslateScreen(
                         HorizontalDivider(thickness = 1.dp, color = p.border)
 
                         Text(
-                            text = outputText.ifEmpty { "Translation appears here automatically." },
+                            text = when {
+                                isTranslating && outputText.isEmpty() -> "Translating..."
+                                outputText.isEmpty() -> "Translation appears here automatically."
+                                else -> outputText
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 14.sp,
                             lineHeight = 21.sp,
@@ -200,6 +245,7 @@ fun TranslateScreen(
                             color = when {
                                 isError -> p.err
                                 outputText.isEmpty() -> p.inkMuted
+                                isTranslating -> p.inkMuted
                                 else -> p.ink
                             },
                             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 40.dp)
@@ -230,7 +276,8 @@ fun TranslateScreen(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                            if (clip.isNotBlank()) onInputTextChange(clip)
+                            val cleaned = ChatTextCleaner.cleanWhatsAppCopiedText(clip)
+                            if (cleaned.isNotBlank()) onInputTextChange(cleaned)
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -239,6 +286,40 @@ fun TranslateScreen(
                         primary = false,
                         enabled = inputText.isNotEmpty(),
                         onClick = { onInputTextChange("") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MatrixActionButton(
+                        label = "SWAP ⇅",
+                        primary = false,
+                        enabled = outputText.isNotBlank() && !isError,
+                        onClick = {
+                            val nextInput = outputText
+                            direction = when (direction) {
+                                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+                                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+                                TranslationDirection.AUTO -> TranslationDirection.AUTO
+                            }
+                            onInputTextChange(nextInput)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    MatrixActionButton(
+                        label = "SHARE",
+                        primary = false,
+                        enabled = outputText.isNotBlank() && !isError,
+                        onClick = {
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, outputText)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Share translation"))
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -321,14 +402,24 @@ fun TranslateScreen(
 
 @Composable
 fun PhrasebookScreen(
+    prefs: UserPreferences,
+    preferencesRepository: UserPreferencesRepository,
     onBack: () -> Unit,
     onSelectPhrase: (String) -> Unit
 ) {
     BackHandler(onBack = onBack)
     val p = TuiTheme.palette
+    val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
+    var showAddForm by remember { mutableStateOf(false) }
+    var newSource by remember { mutableStateOf("") }
+    var newTarget by remember { mutableStateOf("") }
 
-    val allPhrases = remember {
+    val customEntries = remember(prefs.customPhrases) {
+        prefs.customPhrases.entries.map { it.key to it.value }
+    }
+
+    val allBuiltInPhrases = remember {
         val enToMg = BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES.entries
             .map { it.key to it.value }
         val mgToEn = BidirectionalDictionary.MANGLISH_TO_ENGLISH_PHRASES.entries
@@ -336,10 +427,18 @@ fun PhrasebookScreen(
         (enToMg + mgToEn).distinctBy { it.first.lowercase() }
     }
 
-    val filtered = remember(query) {
+    val filteredCustom = remember(query, customEntries) {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) allPhrases
-        else allPhrases.filter {
+        if (q.isEmpty()) customEntries
+        else customEntries.filter {
+            it.first.contains(q, ignoreCase = true) || it.second.contains(q, ignoreCase = true)
+        }
+    }
+
+    val filteredBuiltIn = remember(query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) allBuiltInPhrases
+        else allBuiltInPhrases.filter {
             it.first.contains(q, ignoreCase = true) || it.second.contains(q, ignoreCase = true)
         }
     }
@@ -347,46 +446,173 @@ fun PhrasebookScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         MatrixSubScreenHeader(
             title = "PHRASEBOOK",
-            trailing = "${filtered.size}",
+            trailing = "${filteredCustom.size + filteredBuiltIn.size}",
             onBack = onBack
         )
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp)
-                .border(1.dp, p.borderStrong, RoundedCornerShape(2.dp))
-                .background(p.surface, RoundedCornerShape(2.dp))
-                .padding(horizontal = 12.dp, vertical = 12.dp)
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (query.isEmpty()) {
-                Text(
-                    text = "Search offline phrases...",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.sp,
-                    color = p.inkMuted
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, p.borderStrong, RoundedCornerShape(2.dp))
+                    .background(p.surface, RoundedCornerShape(2.dp))
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+            ) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = "Search offline phrases...",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        color = p.inkMuted
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        color = p.ink
+                    ),
+                    cursorBrush = SolidColor(p.ink),
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-            BasicTextField(
-                value = query,
-                onValueChange = { query = it },
-                singleLine = true,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.sp,
-                    color = p.ink
-                ),
-                cursorBrush = SolidColor(p.ink),
-                modifier = Modifier.fillMaxWidth()
-            )
+
+            if (showAddForm) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, p.borderStrong, RoundedCornerShape(2.dp))
+                        .background(p.surface, RoundedCornerShape(2.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, p.border, RoundedCornerShape(2.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        if (newSource.isEmpty()) {
+                            Text("Phrase / slang (e.g. pwoli saadhanam)", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = p.inkMuted)
+                        }
+                        BasicTextField(
+                            value = newSource,
+                            onValueChange = { newSource = it },
+                            singleLine = true,
+                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.5.sp, color = p.ink),
+                            cursorBrush = SolidColor(p.ink),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, p.border, RoundedCornerShape(2.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        if (newTarget.isEmpty()) {
+                            Text("Meaning / translation (e.g. awesome stuff)", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = p.inkMuted)
+                        }
+                        BasicTextField(
+                            value = newTarget,
+                            onValueChange = { newTarget = it },
+                            singleLine = true,
+                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.5.sp, color = p.ink),
+                            cursorBrush = SolidColor(p.ink),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MatrixActionButton(
+                            label = "SAVE PHRASE",
+                            primary = true,
+                            enabled = newSource.isNotBlank() && newTarget.isNotBlank(),
+                            onClick = {
+                                val s = newSource.trim()
+                                val t = newTarget.trim()
+                                scope.launch {
+                                    preferencesRepository.addCustomPhrase(s, t)
+                                }
+                                newSource = ""
+                                newTarget = ""
+                                showAddForm = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        MatrixActionButton(
+                            label = "CANCEL",
+                            primary = false,
+                            onClick = { showAddForm = false },
+                            modifier = Modifier.weight(0.6f)
+                        )
+                    }
+                }
+            } else {
+                MatrixActionButton(
+                    label = "+ ADD CUSTOM PHRASE",
+                    primary = false,
+                    onClick = { showAddForm = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp)
         ) {
+            if (filteredCustom.isNotEmpty()) {
+                item(key = "custom_header") {
+                    MatrixSectionLabel(text = "CUSTOM PHRASES", trailing = "${filteredCustom.size}")
+                }
+                items(
+                    items = filteredCustom,
+                    key = { "custom_${it.first}" }
+                ) { (source, target) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 52.dp)
+                            .clickable { onSelectPhrase(source) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(source, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = p.inkMuted)
+                            Text(target, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = p.ink)
+                        }
+                        Text(
+                            text = "DELETE",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = p.err,
+                            modifier = Modifier
+                                .clickable {
+                                    scope.launch { preferencesRepository.removeCustomPhrase(source) }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = p.border)
+                }
+                item(key = "builtin_header") {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    MatrixSectionLabel(text = "BUILT-IN", trailing = "${filteredBuiltIn.size}")
+                }
+            }
+
             items(
-                items = filtered,
+                items = filteredBuiltIn,
                 key = { "pb_${it.first}" }
             ) { (source, target) ->
                 Column(

@@ -24,12 +24,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class DetectedTypingState(
-    val packageName: String,
-    val text: String,
-    val hasFocus: Boolean
-)
-
 data class ChatScreenContext(
     val packageName: String = "",
     val appKey: String = "",
@@ -52,6 +46,7 @@ data class SelectedChatMessage(
     val text: String,
     val bounds: Rect,
     val isOutgoing: Boolean,
+    val sender: String? = null,
     val selectedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -61,7 +56,7 @@ class BubbleAccessibilityService : AccessibilityService() {
         const val CLIPBOARD_LABEL_AUTO_EDIT = "BubbleAutoEdit"
         private const val CONTENT_CHANGE_THROTTLE_MS = 350L
         private const val WINDOW_STATE_DEBOUNCE_MS = 60L
-        private const val MAX_DIAG_LOGS = 15
+        private const val MAX_DIAG_LOGS = 100
 
         @Volatile
         var instance: BubbleAccessibilityService? = null
@@ -69,9 +64,6 @@ class BubbleAccessibilityService : AccessibilityService() {
 
         val isRunning: Boolean
             get() = instance != null
-
-        private val _typingStateFlow = MutableStateFlow<DetectedTypingState?>(null)
-        val typingStateFlow: StateFlow<DetectedTypingState?> = _typingStateFlow.asStateFlow()
 
         private val _chatContextFlow = MutableStateFlow(ChatScreenContext())
         val chatContextFlow: StateFlow<ChatScreenContext> = _chatContextFlow.asStateFlow()
@@ -101,9 +93,32 @@ class BubbleAccessibilityService : AccessibilityService() {
             "com.whatsapp.w4b:id/entry"
         )
 
-        private val WHATSAPP_TITLE_IDS = listOf(
-            "com.whatsapp:id/conversation_contact_name",
-            "com.whatsapp.w4b:id/conversation_contact_name"
+        private val WHATSAPP_SENDER_NAME_IDS = listOf(
+            "com.whatsapp:id/name_in_group_tv",
+            "com.whatsapp.w4b:id/name_in_group_tv"
+        )
+
+        private val CHAT_TITLE_IDS = mapOf(
+            "whatsapp" to listOf(
+                "com.whatsapp:id/conversation_contact_name",
+                "com.whatsapp.w4b:id/conversation_contact_name"
+            ),
+            "instagram" to listOf(
+                "com.instagram.android:id/thread_title",
+                "com.instagram.android:id/header_title"
+            ),
+            "telegram" to listOf(
+                "org.telegram.messenger:id/chat_title",
+                "org.thunderdog.challegram:id/chat_title"
+            ),
+            "signal" to listOf(
+                "org.thoughtcrime.securesms:id/title",
+                "org.thoughtcrime.securesms:id/conversation_title_view"
+            ),
+            "messages" to listOf(
+                "com.google.android.apps.messaging:id/conversation_title",
+                "com.samsung.android.messaging:id/conversation_title"
+            )
         )
 
         private val CHAT_HEADER_IDS = mapOf(
@@ -128,6 +143,18 @@ class BubbleAccessibilityService : AccessibilityService() {
                 "com.instagram.android:id/action_bar_container",
                 "com.instagram.android:id/thread_title",
                 "com.instagram.android:id/thread_subtitle"
+            ),
+            "org.telegram.messenger" to listOf(
+                "org.telegram.messenger:id/action_bar",
+                "org.telegram.messenger:id/toolbar"
+            ),
+            "org.thoughtcrime.securesms" to listOf(
+                "org.thoughtcrime.securesms:id/toolbar",
+                "org.thoughtcrime.securesms:id/conversation_title_view"
+            ),
+            "com.google.android.apps.messaging" to listOf(
+                "com.google.android.apps.messaging:id/toolbar",
+                "com.google.android.apps.messaging:id/top_app_bar"
             )
         )
 
@@ -174,6 +201,18 @@ class BubbleAccessibilityService : AccessibilityService() {
             ),
             "org.telegram.messenger" to listOf(
                 "org.telegram.messenger:id/message_text"
+            ),
+            "org.thoughtcrime.securesms" to listOf(
+                "org.thoughtcrime.securesms:id/conversation_item_body"
+            ),
+            "com.google.android.apps.messaging" to listOf(
+                "com.google.android.apps.messaging:id/message_text"
+            ),
+            "com.samsung.android.messaging" to listOf(
+                "com.samsung.android.messaging:id/message_text"
+            ),
+            "com.facebook.orca" to listOf(
+                "com.facebook.orca:id/message_text"
             )
         )
 
@@ -210,6 +249,13 @@ class BubbleAccessibilityService : AccessibilityService() {
             _diagnosticLogsFlow.value = snapshot
         }
 
+        fun clearDiagnostics() {
+            synchronized(logLock) {
+                logBuffer.clear()
+            }
+            _diagnosticLogsFlow.value = emptyList()
+        }
+
         fun isAccessibilityPermissionGranted(context: Context): Boolean {
             val expected = ComponentName(context, BubbleAccessibilityService::class.java)
             val enabledServices = Settings.Secure.getString(
@@ -238,9 +284,6 @@ class BubbleAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastContentEvalMs = 0L
     private var pendingEvalRunnable: Runnable? = null
-
-    @Volatile
-    private var lastChatSnapshot: List<ScreenChatMessage> = emptyList()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -485,14 +528,6 @@ class BubbleAccessibilityService : AccessibilityService() {
                             !root.findAccessibilityNodeInfosByViewId(id).isNullOrEmpty()
                         }
                     }
-                    for (titleId in WHATSAPP_TITLE_IDS) {
-                        val titleNodes = root.findAccessibilityNodeInfosByViewId(titleId)
-                        val title = titleNodes?.firstOrNull()?.text?.toString()?.trim()
-                        if (!title.isNullOrBlank()) {
-                            chatTitle = title
-                            break
-                        }
-                    }
                 }
 
                 "instagram" -> {
@@ -525,6 +560,15 @@ class BubbleAccessibilityService : AccessibilityService() {
                     if (editableNodes.isEmpty()) {
                         collectEditableNodesBounded(root, editableNodes, maxDepth = 12, maxNodes = 180)
                     }
+                }
+            }
+
+            for (titleId in CHAT_TITLE_IDS[appKey].orEmpty()) {
+                val titleNodes = root.findAccessibilityNodeInfosByViewId(titleId)
+                val title = titleNodes?.firstOrNull()?.text?.toString()?.trim()
+                if (!title.isNullOrBlank()) {
+                    chatTitle = title
+                    break
                 }
             }
 
@@ -612,15 +656,6 @@ class BubbleAccessibilityService : AccessibilityService() {
 
     private fun emitContext(ctx: ChatScreenContext) {
         _chatContextFlow.value = ctx
-        if (ctx.isInActiveChat) {
-            _typingStateFlow.value = DetectedTypingState(
-                packageName = ctx.packageName,
-                text = ctx.inputText,
-                hasFocus = true
-            )
-        } else {
-            _typingStateFlow.value = null
-        }
     }
 
     private fun buildEditableSignal(node: AccessibilityNodeInfo): EditableNodeSignal {
@@ -797,12 +832,42 @@ class BubbleAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Backwards-compatible alias for replaceTargetAppText.
-     */
-    fun replaceFocusedText(newText: String): Boolean = replaceTargetAppText(newText)
-
-    fun getLastChatSnapshot(): List<ScreenChatMessage> = lastChatSnapshot
+    private fun extractSenderForMessageNode(
+        node: AccessibilityNodeInfo,
+        pkg: String
+    ): String? {
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return null
+        return try {
+            var parent: AccessibilityNodeInfo? = node.parent
+            var levels = 0
+            while (parent != null && levels < 3) {
+                val cls = parent.className?.toString().orEmpty()
+                if (cls.contains("RecyclerView", ignoreCase = true) ||
+                    cls.contains("ListView", ignoreCase = true)
+                ) {
+                    break
+                }
+                for (senderId in WHATSAPP_SENDER_NAME_IDS) {
+                    val found = parent.findAccessibilityNodeInfosByViewId(senderId) ?: continue
+                    for (candidate in found) {
+                        val viewId = candidate.viewIdResourceName.orEmpty()
+                        if (viewId.contains("quoted", ignoreCase = true)) continue
+                        val parentId = candidate.parent?.viewIdResourceName.orEmpty()
+                        if (parentId.contains("quoted", ignoreCase = true)) continue
+                        val text = candidate.text?.toString()?.trim()
+                        if (!text.isNullOrBlank() && text.length in 1..40) {
+                            return text
+                        }
+                    }
+                }
+                parent = parent.parent
+                levels++
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private fun statusBarHeightPx(): Int {
         val density = resources.displayMetrics.density
@@ -916,11 +981,13 @@ class BubbleAccessibilityService : AccessibilityService() {
                             )
                         ) {
                             val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
+                            val sender = if (!isOutgoing) extractSenderForMessageNode(node, pkg) else null
                             extracted.add(
                                 ScreenChatMessage(
                                     text = text,
                                     bounds = bounds,
-                                    isOutgoing = isOutgoing
+                                    isOutgoing = isOutgoing,
+                                    sender = sender
                                 )
                             )
                         }
@@ -946,19 +1013,9 @@ class BubbleAccessibilityService : AccessibilityService() {
             .sortedBy { it.bounds.top }
             .distinctBy { it.text to (it.bounds.top / 16) }
 
-        if (cleaned.isNotEmpty()) {
-            lastChatSnapshot = cleaned
-        }
         val strategy = if (extracted.isNotEmpty() && !knownIds.isNullOrEmpty()) "id/fb" else "empty"
         appendDiagnostic("[scan] ${ChatScreenClassifier.appKeyForPackage(pkg) ?: pkg} found=${cleaned.size} ($strategy)")
         return cleaned
-    }
-
-    /**
-     * Backwards-compatible method returning plain string messages.
-     */
-    fun readScreenMessages(): List<String> {
-        return readScreenChatMessages().map { it.text }.distinct()
     }
 
     private fun scanMessagesBoundedFallback(
@@ -1166,11 +1223,13 @@ class BubbleAccessibilityService : AccessibilityService() {
                 return null
             }
             val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
+            val sender = if (!isOutgoing) extractSenderForMessageNode(target, pkg) else null
             return SelectedChatMessage(
                 packageName = pkg,
                 text = clean,
                 bounds = bounds,
-                isOutgoing = isOutgoing
+                isOutgoing = isOutgoing,
+                sender = sender
             )
         }
 
@@ -1285,7 +1344,6 @@ class BubbleAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         appendDiagnostic("[sys] a11y interrupted")
-        _typingStateFlow.value = null
         _selectedMessageFlow.value = null
     }
 
@@ -1297,7 +1355,6 @@ class BubbleAccessibilityService : AccessibilityService() {
         }
         appendDiagnostic("[sys] a11y disconnected")
         BubbleTileService.requestListeningState(applicationContext)
-        _typingStateFlow.value = null
         _selectedMessageFlow.value = null
         _chatContextFlow.value = ChatScreenContext()
     }

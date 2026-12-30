@@ -44,11 +44,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
+import com.manglish.app.data.cache.TranslationCacheStore
 import com.manglish.app.data.preferences.BubbleDockEdge
 import com.manglish.app.data.preferences.Provider
 import com.manglish.app.data.preferences.TuiThemeMode
 import com.manglish.app.data.preferences.UserPreferences
 import com.manglish.app.data.preferences.UserPreferencesRepository
+import com.manglish.app.domain.engine.ApiKeyPool
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.ui.components.DottedLeaderRow
 import com.manglish.app.ui.components.DottedLeaderToggleRow
@@ -74,6 +76,9 @@ fun SettingsScreen(
     isA11yEnabled: Boolean,
     isA11yLive: Boolean,
     diagLogCount: Int,
+    cacheEntryCount: Int,
+    appVersion: String,
+    onClearCache: () -> Unit,
     onOpenBubbleLayout: () -> Unit,
     onOpenAiEngine: () -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -151,6 +156,13 @@ fun SettingsScreen(
                     checked = prefs.preserveChatPersonality,
                     onCheckedChange = { scope.launch { preferencesRepository.setPreserveChatPersonality(it) } }
                 )
+                HorizontalDivider(thickness = 1.dp, color = p.border)
+                DottedLeaderRow(
+                    label = "TRANSLATION CACHE",
+                    value = "$cacheEntryCount CACHED · CLEAR",
+                    valueColor = if (cacheEntryCount > 0) p.ink else p.inkMuted,
+                    onClick = if (cacheEntryCount > 0) onClearCache else null
+                )
             }
         }
 
@@ -210,9 +222,16 @@ fun SettingsScreen(
                     onClick = onAddQuickSettingsTile
                 )
                 HorizontalDivider(thickness = 1.dp, color = p.border)
+                DottedLeaderToggleRow(
+                    label = "START ON BOOT",
+                    subtitle = "Restart Bubble after phone reboot if it was active",
+                    checked = prefs.autoStartOnBoot,
+                    onCheckedChange = { scope.launch { preferencesRepository.setAutoStartOnBoot(it) } }
+                )
+                HorizontalDivider(thickness = 1.dp, color = p.border)
                 DottedLeaderRow(
                     label = "VERSION",
-                    value = "0.3",
+                    value = appVersion,
                     valueColor = p.inkMuted
                 )
             }
@@ -438,6 +457,14 @@ fun AiEngineScreen(
                             }
                         }
                     )
+                    if (selectedChoice != EngineChoice.OFFLINE) {
+                        DottedLeaderToggleRow(
+                            label = "AUTO PROVIDER FAILOVER",
+                            subtitle = "Fall back between Gemini & Groq when keys fail",
+                            checked = prefs.autoProviderFailover,
+                            onCheckedChange = { scope.launch { preferencesRepository.setAutoProviderFailover(it) } }
+                        )
+                    }
                 }
             }
 
@@ -694,11 +721,17 @@ fun AiEngineScreen(
 @Composable
 fun DiagnosticsScreen(
     context: Context,
+    prefs: UserPreferences,
+    geminiProvider: GeminiConversionProvider,
+    cacheStore: TranslationCacheStore,
     diagLogs: List<String>,
+    onClearDiagnostics: () -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
     val p = TuiTheme.palette
+    val activeKeys = prefs.activeKeysForSelectedProvider()
+    val poolHealth = ApiKeyPool.shared.getHealthSummary(activeKeys)
 
     Column(modifier = Modifier.fillMaxSize()) {
         MatrixSubScreenHeader(
@@ -711,15 +744,29 @@ fun DiagnosticsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "Live accessibility events from chat apps. Use this log if Bubble fails to detect a chat screen or input box.",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
-                lineHeight = 17.sp,
-                color = p.inkMuted
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, p.border, RoundedCornerShape(2.dp))
+                    .background(p.surface, RoundedCornerShape(2.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                DottedLeaderRow(label = "PROVIDER", value = prefs.selectedProvider.name)
+                if (prefs.selectedProvider == Provider.GEMINI) {
+                    DottedLeaderRow(label = "MODEL", value = geminiProvider.activeModelName())
+                }
+                DottedLeaderRow(
+                    label = "KEY POOL",
+                    value = "${poolHealth.healthy}/${poolHealth.total} OK" +
+                        if (poolHealth.coolingDown > 0) " · ${poolHealth.coolingDown} WAIT" else ""
+                )
+                DottedLeaderRow(
+                    label = "CACHE",
+                    value = "${cacheStore.size()} · ${cacheStore.hitCount()} HITS"
+                )
+            }
 
             LazyColumn(
                 modifier = Modifier
@@ -753,16 +800,28 @@ fun DiagnosticsScreen(
                 }
             }
 
-            MatrixActionButton(
-                label = "COPY LOG",
-                primary = true,
-                enabled = diagLogs.isNotEmpty(),
-                onClick = {
-                    ClipboardHelper.copyToClipboard(context, diagLogs.joinToString("\n"), "Manglish")
-                    Toast.makeText(context, "Copied log", Toast.LENGTH_SHORT).show()
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MatrixActionButton(
+                    label = "COPY LOG",
+                    primary = true,
+                    enabled = diagLogs.isNotEmpty(),
+                    onClick = {
+                        ClipboardHelper.copyToClipboard(context, diagLogs.joinToString("\n"), "Manglish")
+                        Toast.makeText(context, "Copied log", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.weight(1.2f)
+                )
+                MatrixActionButton(
+                    label = "CLEAR",
+                    primary = false,
+                    enabled = diagLogs.isNotEmpty(),
+                    onClick = onClearDiagnostics,
+                    modifier = Modifier.weight(0.8f)
+                )
+            }
         }
     }
 }
