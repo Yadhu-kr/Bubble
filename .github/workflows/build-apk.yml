@@ -1,0 +1,108 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest
+
+      - name: Build APK
+        id: build_apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+            trap 'rm -f "${KEYSTORE_PATH}"' EXIT
+            echo "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+
+            export RELEASE_STORE_FILE="${KEYSTORE_PATH}"
+            export RELEASE_STORE_PASSWORD="${KEYSTORE_PASSWORD}"
+            export RELEASE_KEY_ALIAS="${KEY_ALIAS}"
+            export RELEASE_KEY_PASSWORD="${KEY_PASSWORD}"
+
+            ./gradlew assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/Bubble.apk"
+            echo "apk_path=${RUNNER_TEMP}/Bubble.apk" >> "${GITHUB_OUTPUT}"
+            echo "apk_name=Bubble.apk" >> "${GITHUB_OUTPUT}"
+            echo "build_kind=release" >> "${GITHUB_OUTPUT}"
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "${RUNNER_TEMP}/Bubble-debug.apk"
+            echo "apk_path=${RUNNER_TEMP}/Bubble-debug.apk" >> "${GITHUB_OUTPUT}"
+            echo "apk_name=Bubble-debug.apk" >> "${GITHUB_OUTPUT}"
+            echo "build_kind=debug" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build_apk.outputs.apk_name }}
+          path: ${{ steps.build_apk.outputs.apk_path }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
+          APK_NAME: ${{ steps.build_apk.outputs.apk_name }}
+          BUILD_KIND: ${{ steps.build_apk.outputs.build_kind }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="Bubble ${TAG}"
+          else
+            TAG="latest"
+            TITLE="Bubble Latest (${SHORT_SHA})"
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+          fi
+
+          NOTES="Automated **${BUILD_KIND}** APK built from commit \`${SHORT_SHA}\`."
+          if [ "${BUILD_KIND}" = "debug" ]; then
+            NOTES="${NOTES}"$'\n\n'"Note: Signed with the ephemeral CI debug key because release keystore secrets (\`KEYSTORE_BASE64\`, \`KEYSTORE_PASSWORD\`, \`KEY_ALIAS\`, \`KEY_PASSWORD\`) are not configured yet. Add those secrets to enable consistent in-place release updates."
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_PATH}" --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" "${APK_PATH}" --title "${TITLE}" --notes "${NOTES}"
+          fi
