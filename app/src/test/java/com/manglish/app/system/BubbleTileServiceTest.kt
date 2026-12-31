@@ -2,10 +2,49 @@ package com.manglish.app.system
 
 import android.service.quicksettings.Tile
 import com.manglish.app.system.qs.BubbleTileService
+import com.manglish.app.system.qs.TileToggleAction
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class BubbleTileServiceTest {
+
+    @Test
+    fun `running and paused resolves to inactive Paused state and RESUME action`() {
+        val ui = BubbleTileService.resolveTileState(
+            isServiceRunning = true,
+            hasOverlayPermission = true,
+            isAccessibilityLive = true,
+            isPaused = true
+        )
+        assertEquals(Tile.STATE_INACTIVE, ui.state)
+        assertEquals("Paused", ui.subtitle)
+        assertEquals("Bubble is paused, tap to resume", ui.contentDescription)
+
+        assertEquals(
+            TileToggleAction.RESUME,
+            BubbleTileService.resolveToggleAction(
+                isServiceRunning = true,
+                isPaused = true,
+                hasOverlayPermission = true
+            )
+        )
+    }
+
+    @Test
+    fun `resolveToggleAction returns STOP START and OPEN_SETUP accurately`() {
+        assertEquals(
+            TileToggleAction.STOP,
+            BubbleTileService.resolveToggleAction(isServiceRunning = true, isPaused = false, hasOverlayPermission = true)
+        )
+        assertEquals(
+            TileToggleAction.START,
+            BubbleTileService.resolveToggleAction(isServiceRunning = false, isPaused = false, hasOverlayPermission = true)
+        )
+        assertEquals(
+            TileToggleAction.OPEN_SETUP,
+            BubbleTileService.resolveToggleAction(isServiceRunning = false, isPaused = false, hasOverlayPermission = false)
+        )
+    }
 
     @Test
     fun `running with accessibility live resolves to active On state`() {

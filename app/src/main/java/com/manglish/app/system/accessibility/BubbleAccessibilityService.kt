@@ -31,6 +31,8 @@ data class ChatScreenContext(
     val isInActiveChat: Boolean = false,
     val inputText: String = "",
     val activeChatTitle: String = "",
+    val windowBounds: ScreenBounds = ScreenBounds.EMPTY,
+    val isSensitiveWindow: Boolean = false,
     val updatedAtMs: Long = 0L
 )
 
@@ -281,9 +283,30 @@ class BubbleAccessibilityService : AccessibilityService() {
         }
     }
 
+    private data class AppWindowMatch(
+        val packageName: String,
+        val root: AccessibilityNodeInfo,
+        val bounds: ScreenBounds
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastContentEvalMs = 0L
+    private var lastWindowsChangedEvalMs = 0L
     private var pendingEvalRunnable: Runnable? = null
+
+    @Volatile
+    private var activeSensitiveClassPkg: String = ""
+
+    @Volatile
+    private var activeSensitiveClassAtMs: Long = 0L
+
+    fun requestImmediateReeval() {
+        mainHandler.post {
+            pendingEvalRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingEvalRunnable = null
+            evaluateChatContext()
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -309,15 +332,79 @@ class BubbleAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
 
-        // Ignore our own overlays and SystemUI so opening our popup/shade never clears chat state
-        if (pkg == packageName || pkg == "com.android.systemui") {
+        // Handle TYPE_WINDOWS_CHANGED before checking packageName (it is frequently null)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastWindowsChangedEvalMs >= 45L) {
+                lastWindowsChangedEvalMs = now
+                scheduleContextEval(45L)
+            }
             return
+        }
+
+        val pkg = event.packageName?.toString() ?: return
+        val className = event.className?.toString().orEmpty()
+
+        // Ignore our own overlays
+        if (pkg == packageName) {
+            return
+        }
+
+        // Immediately catch sensitive payment/UPI/PIN/biometric/permission windows
+        // (including SystemUI biometric prompts and embedded WhatsApp Pay / NPCI screens)
+        val isPasswordEvent = event.isPassword
+        val isSensitiveClass = SensitiveWindowDetector.isSensitiveClassName(className)
+        val isSensitivePkgState = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            SensitiveWindowDetector.isSensitivePackage(pkg)
+        if (isPasswordEvent || isSensitiveClass || isSensitivePkgState) {
+            activeSensitiveClassPkg = pkg
+            activeSensitiveClassAtMs = SystemClock.uptimeMillis()
+            _selectedMessageFlow.value = null
+            emitContext(
+                ChatScreenContext(
+                    packageName = pkg,
+                    isInActiveChat = false,
+                    isSensitiveWindow = true,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                scheduleContextEval(120L)
+            }
+            return
+        }
+
+        // Ignore remaining SystemUI chrome so opening the shade never clears chat state
+        if (pkg == "com.android.systemui") {
+            return
+        }
+
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            activeSensitiveClassPkg.isNotEmpty()
+        ) {
+            val navigatedAway = pkg != activeSensitiveClassPkg ||
+                className.contains("Activity", ignoreCase = true) ||
+                className.contains("Conversation", ignoreCase = true) ||
+                className.contains("Launcher", ignoreCase = true)
+            if (navigatedAway && !SensitiveWindowDetector.isSensitivePackage(pkg)) {
+                activeSensitiveClassPkg = ""
+            }
         }
 
         val isChat = isChatPackage(pkg)
         val isIme = isKeyboardPackage(pkg)
+
+        if (isChat &&
+            activeSensitiveClassPkg == pkg &&
+            (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED)
+        ) {
+            val src = event.source
+            if (src != null && src.isEditable && !src.isPassword) {
+                activeSensitiveClassPkg = ""
+            }
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -333,12 +420,13 @@ class BubbleAccessibilityService : AccessibilityService() {
                         emitContext(
                             current.copy(
                                 inputText = text,
+                                isSensitiveWindow = false,
                                 updatedAtMs = System.currentTimeMillis()
                             )
                         )
                     } else {
-                        // Quick composer verification before emitting
-                        val signal = buildEditableSignal(source)
+                        val winBounds = findChatApplicationWindow()?.bounds ?: currentDisplayBounds()
+                        val signal = buildEditableSignal(source, winBounds)
                         if (ChatScreenClassifier.isComposerNode(pkg, signal)) {
                             emitContext(
                                 ChatScreenContext(
@@ -348,6 +436,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                                     isInActiveChat = true,
                                     inputText = text,
                                     activeChatTitle = current.activeChatTitle.takeIf { current.packageName == pkg } ?: "",
+                                    windowBounds = winBounds,
+                                    isSensitiveWindow = false,
                                     updatedAtMs = System.currentTimeMillis()
                                 )
                             )
@@ -359,18 +449,19 @@ class BubbleAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> {
                 if (!isChat) return
                 val cur = _chatContextFlow.value
-                if (cur.isInActiveChat) {
-                    val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-                    val chatRoot = findChatApplicationWindow()?.second
+                if (cur.isInActiveChat && !cur.isSensitiveWindow) {
+                    val chatWin = findChatApplicationWindow()
+                    val winBounds = chatWin?.bounds ?: currentDisplayBounds()
+                    val chatRoot = chatWin?.root
                     val headerBottom = if (chatRoot != null) {
-                        computeChatHeaderBottom(pkg, chatRoot, screenHeight)
+                        computeChatHeaderBottom(pkg, chatRoot, winBounds)
                     } else {
-                        defaultHeaderBottomPx()
+                        defaultHeaderBottomPx(winBounds)
                     }
                     val composerTop = if (chatRoot != null) {
-                        computeComposerTop(pkg, chatRoot, headerBottom, screenHeight)
+                        computeComposerTop(pkg, chatRoot, headerBottom, winBounds)
                     } else {
-                        screenHeight
+                        winBounds.bottom
                     }
                     val selected = event.source?.let {
                         extractMessageFromNode(
@@ -378,7 +469,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                             pkg = pkg,
                             activeTitle = cur.activeChatTitle,
                             headerBottom = headerBottom,
-                            composerTop = composerTop
+                            composerTop = composerTop,
+                            windowBounds = winBounds
                         )
                     }
                     if (selected != null) {
@@ -434,7 +526,56 @@ class BubbleAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed(r, delayMs)
     }
 
-    private fun findTopApplicationWindow(): Pair<String, AccessibilityNodeInfo>? {
+    private fun currentDisplayBounds(): ScreenBounds {
+        val dm = resources.displayMetrics
+        return ScreenBounds(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+    }
+
+    private fun extractWindowBounds(window: AccessibilityWindowInfo, root: AccessibilityNodeInfo): ScreenBounds {
+        val rect = Rect()
+        try {
+            window.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                return ScreenBounds(rect.left, rect.top, rect.right, rect.bottom)
+            }
+        } catch (_: Exception) {}
+        return extractRootBounds(root)
+    }
+
+    private fun extractRootBounds(root: AccessibilityNodeInfo): ScreenBounds {
+        val rect = Rect()
+        try {
+            root.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                return ScreenBounds(rect.left, rect.top, rect.right, rect.bottom)
+            }
+        } catch (_: Exception) {}
+        return currentDisplayBounds()
+    }
+
+    private fun hasAnySensitiveVisibleWindow(): Boolean {
+        return try {
+            val allWindows = windows ?: return false
+            for (window in allWindows) {
+                if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    window.type != AccessibilityWindowInfo.TYPE_SYSTEM
+                ) {
+                    continue
+                }
+                val root = window.root ?: continue
+                val pkg = root.packageName?.toString() ?: continue
+                if (pkg == packageName) continue
+                if (SensitiveWindowDetector.isSensitivePackage(pkg)) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findTopApplicationWindow(): AppWindowMatch? {
         try {
             val allWindows = windows
             // Prefer the highest-layer non-self TYPE_APPLICATION window
@@ -448,7 +589,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                 if (pkg == packageName || pkg == "com.android.systemui" || isKeyboardPackage(pkg)) {
                     continue
                 }
-                return pkg to root
+                return AppWindowMatch(pkg, root, extractWindowBounds(window, root))
             }
         } catch (_: Exception) {}
 
@@ -457,10 +598,10 @@ class BubbleAccessibilityService : AccessibilityService() {
         if (pkg == packageName || pkg == "com.android.systemui" || isKeyboardPackage(pkg)) {
             return null
         }
-        return pkg to activeRoot
+        return AppWindowMatch(pkg, activeRoot, extractRootBounds(activeRoot))
     }
 
-    private fun findChatApplicationWindow(): Pair<String, AccessibilityNodeInfo>? {
+    private fun findChatApplicationWindow(): AppWindowMatch? {
         try {
             val sorted = windows
                 .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
@@ -470,28 +611,70 @@ class BubbleAccessibilityService : AccessibilityService() {
                 val root = window.root ?: continue
                 val pkg = root.packageName?.toString() ?: continue
                 if (isChatPackage(pkg)) {
-                    return pkg to root
+                    return AppWindowMatch(pkg, root, extractWindowBounds(window, root))
                 }
             }
         } catch (_: Exception) {}
 
         val activeRoot = rootInActiveWindow ?: return null
         val pkg = activeRoot.packageName?.toString() ?: return null
-        return if (isChatPackage(pkg)) pkg to activeRoot else null
+        return if (isChatPackage(pkg)) AppWindowMatch(pkg, activeRoot, extractRootBounds(activeRoot)) else null
     }
 
     private fun evaluateChatContext() {
         try {
+            val anySensitiveWin = hasAnySensitiveVisibleWindow()
+            val activeClassSensitive = activeSensitiveClassPkg.isNotEmpty() &&
+                (SystemClock.uptimeMillis() - activeSensitiveClassAtMs) < 120_000L
             val top = findTopApplicationWindow()
+
+            if (anySensitiveWin || (top != null && SensitiveWindowDetector.isSensitivePackage(top.packageName))) {
+                _selectedMessageFlow.value = null
+                val sensPkg = top?.packageName.orEmpty()
+                val cur = _chatContextFlow.value
+                if (!cur.isSensitiveWindow || cur.isInActiveChat) {
+                    emitContext(
+                        ChatScreenContext(
+                            packageName = sensPkg,
+                            isInActiveChat = false,
+                            isSensitiveWindow = true,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    appendDiagnostic("[sec] sensitive window $sensPkg")
+                }
+                return
+            }
+
             if (top == null) {
                 return
             }
-            val (pkg, root) = top
+
+            val pkg = top.packageName
+            val root = top.root
+            val winBounds = top.bounds
+
+            if (activeClassSensitive && pkg == activeSensitiveClassPkg) {
+                _selectedMessageFlow.value = null
+                val cur = _chatContextFlow.value
+                if (!cur.isSensitiveWindow || cur.isInActiveChat) {
+                    emitContext(
+                        ChatScreenContext(
+                            packageName = pkg,
+                            isInActiveChat = false,
+                            isSensitiveWindow = true,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                return
+            }
+
             val appKey = ChatScreenClassifier.appKeyForPackage(pkg)
             if (appKey == null) {
                 _selectedMessageFlow.value = null
                 val cur = _chatContextFlow.value
-                if (cur.packageName != pkg || cur.isInActiveChat) {
+                if (cur.packageName != pkg || cur.isInActiveChat || cur.isSensitiveWindow) {
                     emitContext(
                         ChatScreenContext(
                             packageName = pkg,
@@ -500,6 +683,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                             isInActiveChat = false,
                             inputText = "",
                             activeChatTitle = "",
+                            windowBounds = winBounds,
+                            isSensitiveWindow = false,
                             updatedAtMs = System.currentTimeMillis()
                         )
                     )
@@ -574,7 +759,7 @@ class BubbleAccessibilityService : AccessibilityService() {
 
             val signals = ScreenSignals(
                 packageName = pkg,
-                editableNodes = editableNodes.map { buildEditableSignal(it) },
+                editableNodes = editableNodes.map { buildEditableSignal(it, winBounds) },
                 hasInstagramReelsMarkers = hasInstagramReels,
                 hasInstagramTabBar = hasInstagramTabBar,
                 hasWhatsAppHomeTabs = hasWhatsAppHomeTabs
@@ -582,7 +767,7 @@ class BubbleAccessibilityService : AccessibilityService() {
 
             val inChat = ChatScreenClassifier.isInActiveChat(signals)
             val composerNode = if (inChat) {
-                editableNodes.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it)) }
+                editableNodes.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it, winBounds)) }
             } else {
                 null
             }
@@ -592,7 +777,9 @@ class BubbleAccessibilityService : AccessibilityService() {
             val changed = prev.packageName != pkg ||
                 prev.isInActiveChat != inChat ||
                 prev.inputText != safeText ||
-                prev.activeChatTitle != chatTitle
+                prev.activeChatTitle != chatTitle ||
+                prev.windowBounds != winBounds ||
+                prev.isSensitiveWindow
 
             if (changed) {
                 emitContext(
@@ -603,6 +790,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                         isInActiveChat = inChat,
                         inputText = safeText,
                         activeChatTitle = chatTitle,
+                        windowBounds = winBounds,
+                        isSensitiveWindow = false,
                         updatedAtMs = System.currentTimeMillis()
                     )
                 )
@@ -613,7 +802,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                     hasWhatsAppHomeTabs && !inChat -> " home=true"
                     else -> ""
                 }
-                appendDiagnostic("[$appKey] chat=$inChat$titlePart in=${safeText.length}ch$extra")
+                appendDiagnostic("[$appKey] chat=$inChat$titlePart in=${safeText.length}ch b=${winBounds.left},${winBounds.top}-${winBounds.right},${winBounds.bottom}$extra")
             }
 
             // Track held / selected message state while inside an active chat
@@ -623,15 +812,15 @@ class BubbleAccessibilityService : AccessibilityService() {
                 val nowMs = System.currentTimeMillis()
                 val actionModeActive = isSelectionActionModeActive(pkg, root)
                 if (actionModeActive) {
-                    val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-                    val headerBottom = computeChatHeaderBottom(pkg, root, screenHeight)
-                    val composerTop = computeComposerTop(pkg, root, headerBottom, screenHeight)
+                    val headerBottom = computeChatHeaderBottom(pkg, root, winBounds)
+                    val composerTop = computeComposerTop(pkg, root, headerBottom, winBounds)
                     val foundSel = findSelectedMessageInWindow(
                         pkg = pkg,
                         root = root,
                         activeTitle = chatTitle,
                         headerBottom = headerBottom,
-                        composerTop = composerTop
+                        composerTop = composerTop,
+                        windowBounds = winBounds
                     )
                     if (foundSel != null) {
                         _selectedMessageFlow.value = foundSel
@@ -658,8 +847,12 @@ class BubbleAccessibilityService : AccessibilityService() {
         _chatContextFlow.value = ctx
     }
 
-    private fun buildEditableSignal(node: AccessibilityNodeInfo): EditableNodeSignal {
-        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1).toFloat()
+    private fun buildEditableSignal(
+        node: AccessibilityNodeInfo,
+        windowBounds: ScreenBounds = currentDisplayBounds()
+    ): EditableNodeSignal {
+        val effBounds = if (windowBounds.isValid) windowBounds else currentDisplayBounds()
+        val refHeight = effBounds.height.coerceAtLeast(1).toFloat()
         val rect = Rect()
         try {
             node.getBoundsInScreen(rect)
@@ -677,8 +870,8 @@ class BubbleAccessibilityService : AccessibilityService() {
         return EditableNodeSignal(
             viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" },
             className = try { node.className?.toString() ?: "" } catch (_: Exception) { "" },
-            topFraction = (rect.top / screenHeight).coerceIn(0f, 1f),
-            bottomFraction = (rect.bottom / screenHeight).coerceIn(0f, 1f),
+            topFraction = ((rect.top - effBounds.top) / refHeight).coerceIn(0f, 1f),
+            bottomFraction = ((rect.bottom - effBounds.top) / refHeight).coerceIn(0f, 1f),
             isEditable = try { node.isEditable } catch (_: Exception) { false },
             hintOrText = hintOrText
         )
@@ -737,7 +930,9 @@ class BubbleAccessibilityService : AccessibilityService() {
 
     fun findActiveChatInputNode(): AccessibilityNodeInfo? {
         val chatWindow = findChatApplicationWindow() ?: return null
-        val (pkg, root) = chatWindow
+        val pkg = chatWindow.packageName
+        val root = chatWindow.root
+        val winBounds = chatWindow.bounds
         val candidates = mutableListOf<AccessibilityNodeInfo>()
 
         val ids = when (pkg) {
@@ -755,14 +950,14 @@ class BubbleAccessibilityService : AccessibilityService() {
             }
         } catch (_: Exception) {}
 
-        candidates.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it)) }?.let {
+        candidates.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it, winBounds)) }?.let {
             return it
         }
 
         try {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null && focused.isEditable &&
-                ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(focused))
+                ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(focused, winBounds))
             ) {
                 return focused
             }
@@ -770,7 +965,7 @@ class BubbleAccessibilityService : AccessibilityService() {
 
         val fallback = mutableListOf<AccessibilityNodeInfo>()
         collectEditableNodesBounded(root, fallback, maxDepth = 14, maxNodes = 220)
-        return fallback.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it)) }
+        return fallback.firstOrNull { ChatScreenClassifier.isComposerNode(pkg, buildEditableSignal(it, winBounds)) }
     }
 
     /**
@@ -875,20 +1070,25 @@ class BubbleAccessibilityService : AccessibilityService() {
         return if (id > 0) resources.getDimensionPixelSize(id) else (36 * density).toInt()
     }
 
-    private fun defaultHeaderBottomPx(): Int {
+    private fun defaultHeaderBottomPx(windowBounds: ScreenBounds = currentDisplayBounds()): Int {
         val density = resources.displayMetrics.density
-        return statusBarHeightPx() + (64 * density).toInt()
+        val baseTop = if (windowBounds.isValid && windowBounds.top > statusBarHeightPx()) {
+            windowBounds.top
+        } else {
+            statusBarHeightPx()
+        }
+        return baseTop + (64 * density).toInt()
     }
 
     private fun computeChatHeaderBottom(
         pkg: String,
         root: AccessibilityNodeInfo,
-        screenHeight: Int
+        windowBounds: ScreenBounds
     ): Int {
         val density = resources.displayMetrics.density
-        val statusBarPx = statusBarHeightPx()
-        var headerBottom = defaultHeaderBottomPx()
-        val maxHeaderBottom = (screenHeight * 0.24f).toInt().coerceAtLeast(headerBottom)
+        val effBounds = if (windowBounds.isValid) windowBounds else currentDisplayBounds()
+        var headerBottom = defaultHeaderBottomPx(effBounds)
+        val maxHeaderBottom = (effBounds.top + (effBounds.height * 0.24f).toInt()).coerceAtLeast(headerBottom)
         val headerIds = CHAT_HEADER_IDS[pkg] ?: return headerBottom
         val bounds = Rect()
         try {
@@ -896,7 +1096,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                 val nodes = root.findAccessibilityNodeInfosByViewId(id) ?: continue
                 for (node in nodes) {
                     node.getBoundsInScreen(bounds)
-                    if (bounds.bottom in statusBarPx..maxHeaderBottom) {
+                    if (bounds.bottom in effBounds.top..maxHeaderBottom) {
                         headerBottom = maxOf(headerBottom, bounds.bottom + (4 * density).toInt())
                     }
                 }
@@ -909,10 +1109,11 @@ class BubbleAccessibilityService : AccessibilityService() {
         pkg: String,
         root: AccessibilityNodeInfo,
         headerBottom: Int,
-        screenHeight: Int
+        windowBounds: ScreenBounds
     ): Int {
+        val effBounds = if (windowBounds.isValid) windowBounds else currentDisplayBounds()
         val composerBounds = Rect()
-        var composerTop = screenHeight
+        var composerTop = effBounds.bottom
         try {
             val composerIds = when (pkg) {
                 "com.whatsapp", "com.whatsapp.w4b" -> WHATSAPP_COMPOSER_IDS
@@ -924,7 +1125,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                 val first = found?.firstOrNull()
                 if (first != null) {
                     first.getBoundsInScreen(composerBounds)
-                    if (composerBounds.top in headerBottom until screenHeight) {
+                    if (composerBounds.top in headerBottom until effBounds.bottom) {
                         composerTop = composerBounds.top
                         break
                     }
@@ -944,14 +1145,15 @@ class BubbleAccessibilityService : AccessibilityService() {
             return emptyList()
         }
 
-        val (pkg, root) = chatWindow
-        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        val headerBottom = computeChatHeaderBottom(pkg, root, screenHeight)
+        val pkg = chatWindow.packageName
+        val root = chatWindow.root
+        val winBounds = if (chatWindow.bounds.isValid) chatWindow.bounds else currentDisplayBounds()
+        val headerBottom = computeChatHeaderBottom(pkg, root, winBounds)
         val activeTitle = _chatContextFlow.value.activeChatTitle.trim()
 
         // Find composer top bound so we never pick up draft input or bottom toolbar labels
-        val composerTop = computeComposerTop(pkg, root, headerBottom, screenHeight)
+        val composerTop = computeComposerTop(pkg, root, headerBottom, winBounds)
+        val outgoingThresholdX = winBounds.left + (winBounds.width * 0.52f)
 
         val extracted = mutableListOf<ScreenChatMessage>()
 
@@ -971,7 +1173,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                         if (!bounds.isEmpty &&
                             bounds.width() > 20 &&
                             bounds.height() > 14 &&
-                            bounds.top < screenHeight &&
+                            bounds.top < winBounds.bottom &&
                             ChatScreenClassifier.isWithinChatMessageViewport(
                                 top = bounds.top,
                                 bottom = bounds.bottom,
@@ -980,7 +1182,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                                 isKnownMessageId = true
                             )
                         ) {
-                            val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
+                            val isOutgoing = bounds.centerX() > outgoingThresholdX
                             val sender = if (!isOutgoing) extractSenderForMessageNode(node, pkg) else null
                             extracted.add(
                                 ScreenChatMessage(
@@ -1001,8 +1203,7 @@ class BubbleAccessibilityService : AccessibilityService() {
             scanMessagesBoundedFallback(
                 root = root,
                 outList = extracted,
-                screenWidth = screenWidth,
-                screenHeight = screenHeight,
+                windowBounds = winBounds,
                 headerBottom = headerBottom,
                 composerTop = composerTop,
                 activeTitle = activeTitle
@@ -1021,8 +1222,7 @@ class BubbleAccessibilityService : AccessibilityService() {
     private fun scanMessagesBoundedFallback(
         root: AccessibilityNodeInfo,
         outList: MutableList<ScreenChatMessage>,
-        screenWidth: Int,
-        screenHeight: Int,
+        windowBounds: ScreenBounds,
         headerBottom: Int,
         composerTop: Int,
         activeTitle: String
@@ -1030,6 +1230,7 @@ class BubbleAccessibilityService : AccessibilityService() {
         val visited = intArrayOf(0)
         val maxDepth = 18
         val maxNodes = 350
+        val outgoingThresholdX = windowBounds.left + (windowBounds.width * 0.52f)
 
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
             if (depth > maxDepth || visited[0] >= maxNodes) return
@@ -1058,9 +1259,9 @@ class BubbleAccessibilityService : AccessibilityService() {
                         val validBounds = !bounds.isEmpty &&
                             bounds.width() > 20 &&
                             bounds.height() > 14 &&
-                            bounds.left >= 0 &&
-                            bounds.right <= screenWidth &&
-                            bounds.bottom <= screenHeight &&
+                            bounds.left >= windowBounds.left &&
+                            bounds.right <= windowBounds.right &&
+                            bounds.bottom <= windowBounds.bottom &&
                             ChatScreenClassifier.isWithinChatMessageViewport(
                                 top = bounds.top,
                                 bottom = bounds.bottom,
@@ -1070,7 +1271,7 @@ class BubbleAccessibilityService : AccessibilityService() {
                             )
 
                         if (validBounds) {
-                            val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
+                            val isOutgoing = bounds.centerX() > outgoingThresholdX
                             outList.add(
                                 ScreenChatMessage(
                                     text = text,
@@ -1195,9 +1396,11 @@ class BubbleAccessibilityService : AccessibilityService() {
         pkg: String,
         activeTitle: String,
         headerBottom: Int,
-        composerTop: Int
+        composerTop: Int,
+        windowBounds: ScreenBounds = currentDisplayBounds()
     ): SelectedChatMessage? {
-        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val effBounds = if (windowBounds.isValid) windowBounds else currentDisplayBounds()
+        val outgoingThresholdX = effBounds.left + (effBounds.width * 0.52f)
         val knownIds = KNOWN_MESSAGE_TEXT_IDS[pkg].orEmpty()
 
         fun toSelected(
@@ -1222,7 +1425,7 @@ class BubbleAccessibilityService : AccessibilityService() {
             ) {
                 return null
             }
-            val isOutgoing = bounds.centerX() > (screenWidth * 0.52f)
+            val isOutgoing = bounds.centerX() > outgoingThresholdX
             val sender = if (!isOutgoing) extractSenderForMessageNode(target, pkg) else null
             return SelectedChatMessage(
                 packageName = pkg,
@@ -1293,7 +1496,8 @@ class BubbleAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo,
         activeTitle: String,
         headerBottom: Int,
-        composerTop: Int
+        composerTop: Int,
+        windowBounds: ScreenBounds = currentDisplayBounds()
     ): SelectedChatMessage? {
         val knownIds = KNOWN_MESSAGE_TEXT_IDS[pkg].orEmpty()
         try {
@@ -1324,7 +1528,8 @@ class BubbleAccessibilityService : AccessibilityService() {
                             pkg = pkg,
                             activeTitle = activeTitle,
                             headerBottom = headerBottom,
-                            composerTop = composerTop
+                            composerTop = composerTop,
+                            windowBounds = windowBounds
                         )?.let { return it }
                     }
                 }
@@ -1350,6 +1555,8 @@ class BubbleAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         pendingEvalRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeSensitiveClassPkg = ""
+        activeSensitiveClassAtMs = 0L
         if (instance == this) {
             instance = null
         }

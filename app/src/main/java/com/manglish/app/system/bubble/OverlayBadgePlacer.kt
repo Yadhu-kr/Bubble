@@ -25,9 +25,11 @@ object OverlayBadgePlacer {
         minTop: Int,
         maxBottom: Int,
         horizontalMargin: Int,
-        verticalGap: Int
+        verticalGap: Int,
+        minLeft: Int = 0,
+        maxRight: Int = screenWidth
     ): List<PlacedBadge?> {
-        if (inputs.isEmpty() || screenWidth <= 0 || maxBottom <= minTop) {
+        if (inputs.isEmpty() || screenWidth <= 0 || maxBottom <= minTop || maxRight <= minLeft) {
             return List(inputs.size) { null }
         }
 
@@ -37,12 +39,13 @@ object OverlayBadgePlacer {
         for (input in inputs) {
             val w = input.measuredWidth.coerceAtLeast(1)
             val h = input.measuredHeight.coerceAtLeast(1)
-            val maxLeft = (screenWidth - w - horizontalMargin).coerceAtLeast(horizontalMargin)
+            val effectiveMinLeft = minLeft + horizontalMargin
+            val maxLeft = (maxRight - w - horizontalMargin).coerceAtLeast(effectiveMinLeft)
 
             val left = if (input.isOutgoing) {
-                (input.sourceBoundsRight - w).coerceIn(horizontalMargin, maxLeft)
+                (input.sourceBoundsRight - w).coerceIn(effectiveMinLeft, maxLeft)
             } else {
-                input.sourceBoundsLeft.coerceIn(horizontalMargin, maxLeft)
+                input.sourceBoundsLeft.coerceIn(effectiveMinLeft, maxLeft)
             }
 
             val bubbleH = (input.sourceBoundsBottom - input.sourceBoundsTop).coerceAtLeast(0)

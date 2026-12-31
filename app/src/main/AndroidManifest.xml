@@ -89,6 +89,15 @@
                 android:value="true" />
         </service>
 
+        <!-- Transparent trampoline fallback for starting Bubble from Quick Settings -->
+        <activity
+            android:name=".system.qs.TileStartActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Manglish.Transparent"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTask" />
+
         <!-- Opt-in auto-start receiver after device reboot or app update -->
         <receiver
             android:name=".system.boot.BootStartReceiver"

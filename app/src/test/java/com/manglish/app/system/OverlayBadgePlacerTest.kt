@@ -102,4 +102,42 @@ class OverlayBadgePlacerTest {
 
         assertEquals(460, placed[0]!!.top)
     }
+
+    @Test
+    fun `badges clamp horizontally inside floating window bounds`() {
+        val inputs = listOf(
+            BadgeInput(
+                sourceBoundsLeft = 100, // left of floating window
+                sourceBoundsTop = 300,
+                sourceBoundsRight = 400,
+                sourceBoundsBottom = 380,
+                isOutgoing = false,
+                measuredWidth = 300,
+                measuredHeight = 60
+            ),
+            BadgeInput(
+                sourceBoundsLeft = 500,
+                sourceBoundsTop = 500,
+                sourceBoundsRight = 900, // right of floating window
+                sourceBoundsBottom = 580,
+                isOutgoing = true,
+                measuredWidth = 300,
+                measuredHeight = 60
+            )
+        )
+
+        val placed = OverlayBadgePlacer.placeBadges(
+            inputs = inputs,
+            screenWidth = 2400,
+            minTop = 200,
+            maxBottom = 1000,
+            horizontalMargin = 20,
+            verticalGap = 8,
+            minLeft = 120,
+            maxRight = 760
+        )
+
+        assertEquals(140, placed[0]!!.left)
+        assertEquals(760 - 300 - 20, placed[1]!!.left)
+    }
 }

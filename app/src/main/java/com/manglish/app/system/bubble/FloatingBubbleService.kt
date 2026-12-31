@@ -11,6 +11,8 @@ import android.app.Service
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -43,6 +45,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.manglish.app.R
 import com.manglish.app.ai.gemini.GeminiConversionProvider
 import com.manglish.app.ai.groq.GroqConversionProvider
@@ -65,6 +68,7 @@ import com.manglish.app.engine.normalizer.ChatTextCleaner
 import com.manglish.app.system.accessibility.BubbleAccessibilityService
 import com.manglish.app.system.accessibility.ChatScreenClassifier
 import com.manglish.app.system.accessibility.ChatScreenContext
+import com.manglish.app.system.accessibility.ScreenBounds
 import com.manglish.app.system.accessibility.ScreenChatMessage
 import com.manglish.app.system.accessibility.SelectedChatMessage
 import com.manglish.app.system.clipboard.ClipboardHelper
@@ -117,6 +121,7 @@ class FloatingBubbleService : Service() {
         const val ACTION_PAUSE_15M = "com.manglish.app.ACTION_PAUSE_15M"
         const val ACTION_RESUME = "com.manglish.app.ACTION_RESUME"
         const val ACTION_STOP = "com.manglish.app.ACTION_STOP"
+        const val ACTION_START_FROM_TILE = "com.manglish.app.ACTION_START_FROM_TILE"
         const val EXTRA_PREVIEW_DURATION_MS = "preview_duration_ms"
         private const val CHANNEL_ID = "manglish_bubble_channel"
         private const val NOTIF_ID = 101
@@ -131,6 +136,9 @@ class FloatingBubbleService : Service() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isPaused = MutableStateFlow(false)
+        val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
 
         fun stopUserRequested(context: Context) {
             UserPreferencesRepository(context.applicationContext).setWasServiceRunningSync(false)
@@ -178,7 +186,7 @@ class FloatingBubbleService : Service() {
         )
     }
 
-    private lateinit var windowManager: WindowManager
+    private var windowManager: WindowManager? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -198,6 +206,9 @@ class FloatingBubbleService : Service() {
     private var lastAppliedEdge: BubbleDockEdge? = null
     private var lastAppliedYPercent: Float = -1f
     private var lastAppliedXPercent: Float = -1f
+    private var lastAppliedAnchorBounds: ScreenBounds = ScreenBounds.EMPTY
+    private var isBubbleAttached: Boolean = false
+    private var postStartRefreshJob: Job? = null
 
     private var bubbleView: LinearLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -270,9 +281,9 @@ class FloatingBubbleService : Service() {
     private fun navBarBottomPx(): Int {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
-                val bottom = windowManager.currentWindowMetrics.windowInsets
-                    .getInsets(WindowInsets.Type.navigationBars()).bottom
-                if (bottom >= 0) {
+                val bottom = windowManager?.currentWindowMetrics?.windowInsets
+                    ?.getInsets(WindowInsets.Type.navigationBars())?.bottom
+                if (bottom != null && bottom >= 0) {
                     return bottom.coerceIn(dp(4), dp(48))
                 }
             } catch (_: Exception) {}
@@ -280,6 +291,95 @@ class FloatingBubbleService : Service() {
         val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
         val raw = if (id > 0) resources.getDimensionPixelSize(id) else dp(16)
         return raw.coerceIn(dp(8), dp(48))
+    }
+
+    private fun currentDisplayBounds(): ScreenBounds {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val bounds = windowManager?.currentWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return ScreenBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
+                }
+            } catch (_: Exception) {}
+        }
+        val dm = resources.displayMetrics
+        return ScreenBounds(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+    }
+
+    private fun currentCutoutInsets(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val insets = windowManager?.currentWindowMetrics?.windowInsets
+                    ?.getInsets(WindowInsets.Type.displayCutout())
+                if (insets != null) {
+                    return insets.left.coerceAtLeast(0) to insets.right.coerceAtLeast(0)
+                }
+            } catch (_: Exception) {}
+        }
+        return 0 to 0
+    }
+
+    private fun currentAnchorBounds(
+        ctx: ChatScreenContext = BubbleAccessibilityService.chatContextFlow.value
+    ): ScreenBounds {
+        val display = currentDisplayBounds()
+        val useChatWindow = ctx.isInActiveChat &&
+            !ctx.isSensitiveWindow &&
+            System.currentTimeMillis() >= previewUntilMs
+        return BubbleWindowPositioner.resolveAnchorBounds(
+            displayBounds = display,
+            chatWindowBounds = ctx.windowBounds,
+            useChatWindow = useChatWindow
+        )
+    }
+
+    private fun currentBubblePlacement(
+        edge: BubbleDockEdge = cachedPrefs.bubbleDockEdge,
+        xPercent: Float = cachedPrefs.bubbleXPercent,
+        yPercent: Float = cachedPrefs.bubbleYPercent,
+        effectiveWidthOverride: Int? = null,
+        ctx: ChatScreenContext = BubbleAccessibilityService.chatContextFlow.value
+    ): BubblePlacement {
+        val display = currentDisplayBounds()
+        val anchor = currentAnchorBounds(ctx)
+        val (safeLeft, safeRight) = currentCutoutInsets()
+        val handleW = handleView?.width?.takeIf { it > 0 } ?: handleWidthPx(cachedPrefs.bubbleSizeDp)
+        val handleH = handleView?.height?.takeIf { it > 0 } ?: handleHeightPx(cachedPrefs.bubbleSizeDp)
+        val effectiveW = effectiveWidthOverride ?: if (pillView?.visibility == View.VISIBLE) {
+            bubbleView?.width?.takeIf { it > 0 } ?: handleW
+        } else {
+            handleW
+        }
+        return BubbleWindowPositioner.computePosition(
+            edge = edge,
+            xPercent = xPercent,
+            yPercent = yPercent,
+            handleWidth = handleW,
+            effectiveWidth = effectiveW,
+            handleHeight = handleH,
+            displayBounds = display,
+            anchorBounds = anchor,
+            statusBarTop = statusBarTopPx(),
+            bottomInset = navBarBottomPx(),
+            safeLeftInset = safeLeft,
+            safeRightInset = safeRight,
+            freeMarginPx = dp(12),
+            floatingTopClearancePx = dp(24),
+            bottomClearancePx = dp(56)
+        )
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        dismissScreenTranslationOverlay()
+        dismissSelectedMessageOverlay(immediate = true)
+        if (overlayHostView != null) {
+            collapsePopup(immediate = true)
+        }
+        if (isBubbleAttached && !isDragging) {
+            repositionBubbleToCurrentAnchor()
+        }
+        BubbleAccessibilityService.instance?.requestImmediateReeval()
     }
 
     private fun overlayWindowType(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -395,53 +495,81 @@ class FloatingBubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        try {
+            startForegroundNotification()
+        } catch (e: Exception) {
+            BubbleAccessibilityService.appendDiagnostic("[svc] startForeground failed: ${e.javaClass.simpleName}")
+            _isRunning.value = false
+            _isPaused.value = false
+            BubbleTileService.requestListeningState(applicationContext)
+            stopSelf()
+            return
+        }
         _isRunning.value = true
+        _isPaused.value = false
         preferencesRepository.setWasServiceRunningSync(true)
         cacheStore.loadFromDisk()
         BubbleTileService.requestListeningState(applicationContext)
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        startForegroundNotification()
         createBubbleView()
         observePreferences()
         observeChatContext()
         observeSmartPill()
         observeSelectedMessage()
         startClipboardObserver()
+        schedulePostStartContextRefresh(fromTile = false)
         BubbleAccessibilityService.appendDiagnostic("[svc] bubble daemon started (cache=${cacheStore.size()})")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!_isRunning.value) {
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
+            ACTION_START_FROM_TILE -> {
+                pausedUntilMs = 0L
+                _isPaused.value = false
+                pauseResumeJob?.cancel()
+                updateForegroundNotification()
+                BubbleTileService.requestListeningState(applicationContext)
+                applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                schedulePostStartContextRefresh(fromTile = true)
+                BubbleAccessibilityService.appendDiagnostic("[svc] started from QS tile")
+            }
             ACTION_SHOW_PREVIEW -> {
                 val durationMs = intent.getLongExtra(EXTRA_PREVIEW_DURATION_MS, 5000L).coerceIn(1500L, 15000L)
                 triggerPreview(durationMs)
             }
             ACTION_PAUSE_15M -> {
                 pausedUntilMs = System.currentTimeMillis() + PAUSE_DURATION_MS
-                collapsePopup(immediate = true)
-                dismissScreenTranslationOverlay()
-                dismissSelectedMessageOverlay(immediate = true)
-                dismissClipboardPreviewPill()
+                _isPaused.value = true
+                detachAllOverlaysImmediately()
                 hidePill()
                 updateForegroundNotification()
-                applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                BubbleTileService.requestListeningState(applicationContext)
                 pauseResumeJob?.cancel()
                 pauseResumeJob = serviceScope.launch {
                     delay(PAUSE_DURATION_MS)
                     pausedUntilMs = 0L
+                    _isPaused.value = false
                     updateForegroundNotification()
+                    BubbleTileService.requestListeningState(applicationContext)
                     applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
                 }
                 BubbleAccessibilityService.appendDiagnostic("[svc] paused 15m")
             }
             ACTION_RESUME -> {
                 pausedUntilMs = 0L
+                _isPaused.value = false
                 pauseResumeJob?.cancel()
                 updateForegroundNotification()
+                BubbleTileService.requestListeningState(applicationContext)
                 applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                schedulePostStartContextRefresh(fromTile = false)
                 BubbleAccessibilityService.appendDiagnostic("[svc] resumed")
             }
             ACTION_STOP -> {
+                _isPaused.value = false
                 preferencesRepository.setWasServiceRunningSync(false)
                 stopSelf()
                 return START_NOT_STICKY
@@ -450,13 +578,30 @@ class FloatingBubbleService : Service() {
         return START_STICKY
     }
 
+    private fun schedulePostStartContextRefresh(fromTile: Boolean) {
+        postStartRefreshJob?.cancel()
+        postStartRefreshJob = serviceScope.launch {
+            BubbleAccessibilityService.instance?.requestImmediateReeval()
+            delay(450L)
+            BubbleAccessibilityService.instance?.requestImmediateReeval()
+            if (fromTile) {
+                delay(500L)
+                if (cachedPrefs.chatOnlyMode && !BubbleAccessibilityService.isRunning) {
+                    Toast.makeText(
+                        this@FloatingBubbleService,
+                        "Enable Bubble in Accessibility settings to show it in chats.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            delay(fromTile.let { if (it) 150L else 650L })
+            BubbleAccessibilityService.instance?.requestImmediateReeval()
+        }
+    }
+
     private fun triggerPreview(durationMs: Long) {
         previewUntilMs = System.currentTimeMillis() + durationMs
-        bubbleView?.let {
-            it.visibility = View.VISIBLE
-            handleView?.translationX = 0f
-            handleView?.alpha = 1f
-        }
+        applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value, animateEntrance = true)
         previewHideJob?.cancel()
         previewHideJob = serviceScope.launch {
             delay(durationMs)
@@ -522,7 +667,12 @@ class FloatingBubbleService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager?.createNotificationChannel(channel)
         }
-        startForeground(NOTIF_ID, buildServiceNotification())
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIF_ID, buildServiceNotification(), fgsType)
     }
 
     private fun updateForegroundNotification() {
@@ -569,6 +719,11 @@ class FloatingBubbleService : Service() {
     private fun observeChatContext() {
         serviceScope.launch {
             BubbleAccessibilityService.chatContextFlow.collect { ctx ->
+                if (ctx.isSensitiveWindow) {
+                    detachAllOverlaysImmediately()
+                    return@collect
+                }
+
                 val leftHostApp = popupHostPackage.isNotBlank() &&
                     ctx.packageName.isNotBlank() &&
                     ctx.packageName != popupHostPackage
@@ -588,12 +743,117 @@ class FloatingBubbleService : Service() {
                     dismissClipboardPreviewPill()
                 }
                 applyBubbleVisibility(ctx)
+                if (isBubbleAttached && !isDragging && ctx.windowBounds != lastAppliedAnchorBounds) {
+                    repositionBubbleToCurrentAnchor(ctx)
+                }
             }
         }
     }
 
-    private fun applyBubbleVisibility(ctx: ChatScreenContext, animateEntrance: Boolean = false) {
+    private fun attachBubbleToWindow(): Boolean {
+        val bubble = bubbleView ?: return false
+        val params = bubbleParams ?: return false
+        if (isBubbleAttached && bubble.isAttachedToWindow) {
+            bubble.visibility = View.VISIBLE
+            return false
+        }
+        val wm = windowManager ?: return false
+        return try {
+            bubble.visibility = View.VISIBLE
+            wm.addView(bubble, params)
+            isBubbleAttached = true
+            true
+        } catch (e: Exception) {
+            isBubbleAttached = bubble.isAttachedToWindow
+            false
+        }
+    }
+
+    private fun detachBubbleFromWindow() {
         val bubble = bubbleView ?: return
+        handleView?.animate()?.cancel()
+        handleView?.translationX = 0f
+        handleView?.alpha = 1f
+        hidePillImmediate()
+        if (!isBubbleAttached && !bubble.isAttachedToWindow) return
+        val wm = windowManager
+        isBubbleAttached = false
+        try {
+            wm?.removeViewImmediate(bubble)
+        } catch (_: Exception) {
+            try { wm?.removeView(bubble) } catch (_: Exception) {}
+        }
+    }
+
+    private fun detachAllOverlaysImmediately() {
+        batchTranslationJob?.cancel()
+        snapshotLoadJob?.cancel()
+        writeTranslationJob?.cancel()
+        selectedTranslationJob?.cancel()
+        clipboardDismissJob?.cancel()
+        undoHideJob?.cancel()
+        isShowingUndoPill = false
+        lastUndoOriginalText = ""
+        currentSmartTranslatedText = ""
+        finishCollapsingHostImmediate()
+
+        val wm = windowManager
+        overlayHostView?.let { host ->
+            overlayHostView = null
+            overlaySheetView = null
+            overlayLogoView = null
+            overlayPopupParams = null
+            popupHostPackage = ""
+            try { wm?.removeViewImmediate(host) } catch (_: Exception) {
+                try { wm?.removeView(host) } catch (_: Exception) {}
+            }
+        }
+        screenOverlayView?.let { v ->
+            screenOverlayView = null
+            try { wm?.removeViewImmediate(v) } catch (_: Exception) {
+                try { wm?.removeView(v) } catch (_: Exception) {}
+            }
+        }
+        selectedOverlayView?.let { v ->
+            selectedOverlayView = null
+            selectedOverlayOrigTv = null
+            selectedOverlayTransTv = null
+            selectedOverlayMetaTv = null
+            selectedOverlayKey = ""
+            selectedOverlayCopyText = ""
+            v.animate().cancel()
+            try { wm?.removeViewImmediate(v) } catch (_: Exception) {
+                try { wm?.removeView(v) } catch (_: Exception) {}
+            }
+        }
+        clipboardPillView?.let { v ->
+            clipboardPillView = null
+            v.animate().cancel()
+            try { wm?.removeViewImmediate(v) } catch (_: Exception) {
+                try { wm?.removeView(v) } catch (_: Exception) {}
+            }
+        }
+        detachBubbleFromWindow()
+    }
+
+    private fun hidePillImmediate() {
+        val pill = pillView ?: return
+        isShowingUndoPill = false
+        undoHideJob?.cancel()
+        currentSmartTranslatedText = ""
+        pill.animate().cancel()
+        pill.visibility = View.GONE
+        pill.alpha = 1f
+        pill.translationX = 0f
+        pill.scaleX = 1f
+    }
+
+    private fun applyBubbleVisibility(ctx: ChatScreenContext, animateEntrance: Boolean = false) {
+        if (bubbleView == null) return
+        if (ctx.isSensitiveWindow) {
+            detachAllOverlaysImmediately()
+            return
+        }
         if (overlayHostView != null || collapsingHostView != null || screenOverlayView != null) {
             return
         }
@@ -609,33 +869,23 @@ class FloatingBubbleService : Service() {
             else -> false
         }
 
-        val targetVis = if (shouldShow) View.VISIBLE else View.GONE
-        if (bubble.visibility != targetVis) {
-            bubble.visibility = targetVis
-            if (shouldShow && animateEntrance) {
+        if (shouldShow) {
+            repositionBubbleToCurrentAnchor(ctx)
+            val newlyAttached = attachBubbleToWindow()
+            if (newlyAttached && animateEntrance) {
                 animateHandleSlideIn()
-            } else if (shouldShow) {
+            } else {
                 handleView?.animate()?.cancel()
                 handleView?.translationX = 0f
                 handleView?.alpha = 1f
-            } else {
-                hidePill()
             }
-        } else if (shouldShow) {
-            // Cancel any stale slide-out animation if popup collapsed before slide-out ended
-            handleView?.animate()?.cancel()
-            if (animateEntrance) {
-                animateHandleSlideIn()
-            } else {
-                handleView?.translationX = 0f
-                handleView?.alpha = 1f
-            }
+        } else {
+            detachBubbleFromWindow()
         }
     }
 
     private fun animateHandleSlideOut() {
         val handle = handleView ?: return
-        val bubble = bubbleView ?: return
         val fromRight = cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT
         val shift = if (fromRight) handle.width.coerceAtLeast(dp(36)).toFloat() else -handle.width.coerceAtLeast(dp(36)).toFloat()
         handle.animate().cancel()
@@ -646,7 +896,7 @@ class FloatingBubbleService : Service() {
             .setInterpolator(EASE_IN_EXIT)
             .withEndAction {
                 if (overlayHostView != null || collapsingHostView != null) {
-                    bubble.visibility = View.GONE
+                    detachBubbleFromWindow()
                 }
                 handle.translationX = 0f
                 handle.alpha = 1f
@@ -673,17 +923,30 @@ class FloatingBubbleService : Service() {
         val p = palette()
         val wPx = handleWidthPx(cachedPrefs.bubbleSizeDp)
         val hPx = handleHeightPx(cachedPrefs.bubbleSizeDp)
+        val initialPlacement = currentBubblePlacement(
+            edge = cachedPrefs.bubbleDockEdge,
+            xPercent = cachedPrefs.bubbleXPercent,
+            yPercent = cachedPrefs.bubbleYPercent,
+            effectiveWidthOverride = wPx
+        )
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = computeTargetX(cachedPrefs.bubbleDockEdge, cachedPrefs.bubbleXPercent, wPx)
-            y = computeTargetY(cachedPrefs.bubbleYPercent, hPx)
+            x = initialPlacement.x
+            y = initialPlacement.y
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         bubbleParams = params
 
@@ -691,7 +954,7 @@ class FloatingBubbleService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             alpha = cachedPrefs.bubbleOpacity
-            visibility = if (cachedPrefs.chatOnlyMode) View.GONE else View.VISIBLE
+            visibility = View.VISIBLE
         }
 
         val handle = DotMatrixHandleView(this).apply {
@@ -781,8 +1044,8 @@ class FloatingBubbleService : Service() {
 
         arrangePillSide(container, handle, pill, cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT)
         attachUnifiedHandleTouch(handle)
-
-        windowManager.addView(container, params)
+        isBubbleAttached = false
+        // Do not attach until applyBubbleVisibility decides a valid non-sensitive chat context is active
     }
 
     private fun arrangePillSide(container: LinearLayout, handle: View, pill: View, onLeft: Boolean) {
@@ -844,13 +1107,13 @@ class FloatingBubbleService : Service() {
                         handle.animate().scaleX(1.04f).scaleY(1.04f).setDuration(100).setInterpolator(EASE_OUT).start()
                     }
                     if (isDragging) {
-                        val screenW = resources.displayMetrics.widthPixels
-                        val screenH = resources.displayMetrics.heightPixels
-                        val minY = statusBarTopPx()
-                        val maxY = (screenH - container.height.coerceAtLeast(dp(44)) - dp(56)).coerceAtLeast(minY)
-                        val maxX = (screenW - container.width.coerceAtLeast(dp(32))).coerceAtLeast(0)
-                        params.x = (startParamX + dx.toInt()).coerceIn(0, maxX)
-                        params.y = (startParamY + dy.toInt()).coerceIn(minY, maxY)
+                        val effectiveW = container.width.takeIf { it > 0 } ?: handleWidthPx(cachedPrefs.bubbleSizeDp)
+                        val placement = currentBubblePlacement(
+                            edge = cachedPrefs.bubbleDockEdge,
+                            effectiveWidthOverride = effectiveW
+                        )
+                        params.x = (startParamX + dx.toInt()).coerceIn(placement.minX, placement.maxX)
+                        params.y = (startParamY + dy.toInt()).coerceIn(placement.minY, placement.maxY)
                         safeUpdateLayout(container, params)
                     }
                     true
@@ -863,40 +1126,42 @@ class FloatingBubbleService : Service() {
 
                     if (isDragging) {
                         isDragging = false
-                        val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-                        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-                        val yPercent = (params.y.toFloat() / screenH).coerceIn(0.10f, 0.85f)
                         val handleW = handle.width.coerceAtLeast(handleWidthPx(cachedPrefs.bubbleSizeDp))
+                        val containerW = container.width.takeIf { it > 0 } ?: handleW
+                        val display = currentDisplayBounds()
+                        val anchor = currentAnchorBounds()
+                        val (safeLeft, safeRight) = currentCutoutInsets()
+                        val snap = BubbleWindowPositioner.computeSnapResult(
+                            currentX = params.x,
+                            currentY = params.y,
+                            containerWidth = containerW,
+                            handleWidth = handleW,
+                            pillVisible = pillView?.visibility == View.VISIBLE,
+                            snapToEdge = cachedPrefs.snapToEdge,
+                            displayBounds = display,
+                            anchorBounds = anchor,
+                            safeLeftInset = safeLeft,
+                            safeRightInset = safeRight
+                        )
 
-                        val newEdge: BubbleDockEdge
-                        val xPercent: Float
                         if (cachedPrefs.snapToEdge) {
-                            val onRight = (params.x + container.width / 2) >= (screenW / 2)
-                            newEdge = if (onRight) BubbleDockEdge.RIGHT else BubbleDockEdge.LEFT
-                            xPercent = if (onRight) 1.0f else 0.0f
                             val pill = pillView
                             if (pill != null) {
-                                arrangePillSide(container, handle, pill, onLeft = onRight)
+                                arrangePillSide(container, handle, pill, onLeft = snap.edge == BubbleDockEdge.RIGHT)
                             }
-                            val targetX = if (onRight) {
-                                (screenW - (if (pillView?.visibility == View.VISIBLE) container.width else handleW)).coerceAtLeast(0)
-                            } else {
-                                0
-                            }
-                            animateBubbleX(container, params, targetX) {
-                                handle.setDockEdge(newEdge, isDetached = false)
+                            animateBubbleX(container, params, snap.targetX) {
+                                handle.setDockEdge(snap.edge, isDetached = false)
                             }
                         } else {
-                            newEdge = BubbleDockEdge.FREE
-                            xPercent = (params.x.toFloat() / (screenW - handleW).coerceAtLeast(1)).coerceIn(0f, 1f)
                             handle.setDockEdge(BubbleDockEdge.FREE, isDetached = true)
                         }
 
-                        lastAppliedEdge = newEdge
-                        lastAppliedYPercent = yPercent
-                        lastAppliedXPercent = xPercent
+                        lastAppliedEdge = snap.edge
+                        lastAppliedYPercent = snap.yPercent
+                        lastAppliedXPercent = snap.xPercent
+                        lastAppliedAnchorBounds = anchor
                         serviceScope.launch {
-                            preferencesRepository.setBubblePosition(newEdge, yPercent, xPercent)
+                            preferencesRepository.setBubblePosition(snap.edge, snap.yPercent, snap.xPercent)
                         }
                     } else if (!longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
                         onShortTapBubble()
@@ -1059,50 +1324,38 @@ class FloatingBubbleService : Service() {
         bubbleParams?.let { safeUpdateLayout(container, it) }
     }
 
-    private fun applyBubblePosition(edge: BubbleDockEdge, yPercent: Float, xPercent: Float) {
+    private fun repositionBubbleToCurrentAnchor(
+        ctx: ChatScreenContext = BubbleAccessibilityService.chatContextFlow.value
+    ) {
+        val anchor = currentAnchorBounds(ctx)
+        lastAppliedAnchorBounds = anchor
+        applyBubblePosition(cachedPrefs.bubbleDockEdge, cachedPrefs.bubbleYPercent, cachedPrefs.bubbleXPercent, ctx)
+    }
+
+    private fun applyBubblePosition(
+        edge: BubbleDockEdge,
+        yPercent: Float,
+        xPercent: Float,
+        ctx: ChatScreenContext = BubbleAccessibilityService.chatContextFlow.value
+    ) {
         val container = bubbleView ?: return
         val handle = handleView ?: return
         val pill = pillView ?: return
         val params = bubbleParams ?: return
-        val wPx = handleWidthPx(cachedPrefs.bubbleSizeDp)
-        val hPx = handleHeightPx(cachedPrefs.bubbleSizeDp)
+        val placement = currentBubblePlacement(edge = edge, xPercent = xPercent, yPercent = yPercent, ctx = ctx)
+        lastAppliedAnchorBounds = currentAnchorBounds(ctx)
 
         handle.setDockEdge(edge, isDetached = edge == BubbleDockEdge.FREE)
         arrangePillSide(container, handle, pill, onLeft = edge != BubbleDockEdge.LEFT)
-        params.x = computeTargetX(edge, xPercent, wPx)
-        params.y = computeTargetY(yPercent, hPx)
+        params.x = placement.x
+        params.y = placement.y
         safeUpdateLayout(container, params)
-    }
-
-    private fun computeTargetX(edge: BubbleDockEdge, xPercent: Float, handleWPx: Int): Int {
-        val screenW = resources.displayMetrics.widthPixels
-        val effectiveW = if (pillView?.visibility == View.VISIBLE) {
-            bubbleView?.width?.takeIf { it > 0 } ?: handleWPx
-        } else {
-            handleWPx
-        }
-        return when (edge) {
-            BubbleDockEdge.LEFT -> 0
-            BubbleDockEdge.RIGHT -> (screenW - effectiveW).coerceAtLeast(0)
-            BubbleDockEdge.FREE -> {
-                val margin = dp(12)
-                val usable = (screenW - handleWPx - margin * 2).coerceAtLeast(0)
-                margin + (usable * xPercent.coerceIn(0f, 1f)).toInt()
-            }
-        }
-    }
-
-    private fun computeTargetY(yPercent: Float, handleHPx: Int): Int {
-        val screenH = resources.displayMetrics.heightPixels
-        val minY = statusBarTopPx()
-        val maxY = (screenH - handleHPx - dp(56)).coerceAtLeast(minY)
-        return (screenH * yPercent.coerceIn(0.10f, 0.85f)).toInt().coerceIn(minY, maxY)
     }
 
     private fun safeUpdateLayout(view: View, params: WindowManager.LayoutParams) {
         try {
-            if (view.windowToken != null) {
-                windowManager.updateViewLayout(view, params)
+            if (view.windowToken != null && view.isAttachedToWindow) {
+                windowManager?.updateViewLayout(view, params)
             }
         } catch (_: Exception) {}
     }
@@ -1147,8 +1400,8 @@ class FloatingBubbleService : Service() {
         pill.scaleX = 1f
         if (onRightEdge) {
             bubble.post {
-                val screenW = resources.displayMetrics.widthPixels
-                params.x = (screenW - bubble.width).coerceAtLeast(0)
+                val w = bubble.width.takeIf { it > 0 } ?: handleWidthPx(cachedPrefs.bubbleSizeDp)
+                params.x = currentBubblePlacement(edge = BubbleDockEdge.RIGHT, effectiveWidthOverride = w).x
                 safeUpdateLayout(bubble, params)
             }
         }
@@ -1274,7 +1527,7 @@ class FloatingBubbleService : Service() {
         val bubble = bubbleView ?: return
         val params = bubbleParams ?: return
         val handle = handleView ?: return
-        if (bubble.visibility != View.VISIBLE) return
+        if (bubble.visibility != View.VISIBLE || !isBubbleAttached) return
 
         isShowingUndoPill = false
         undoHideJob?.cancel()
@@ -1310,8 +1563,8 @@ class FloatingBubbleService : Service() {
 
         if (onRightEdge) {
             bubble.post {
-                val screenW = resources.displayMetrics.widthPixels
-                params.x = (screenW - bubble.width).coerceAtLeast(0)
+                val w = bubble.width.takeIf { it > 0 } ?: handleWidthPx(cachedPrefs.bubbleSizeDp)
+                params.x = currentBubblePlacement(edge = BubbleDockEdge.RIGHT, effectiveWidthOverride = w).x
                 safeUpdateLayout(bubble, params)
             }
         }
@@ -1342,8 +1595,10 @@ class FloatingBubbleService : Service() {
                 pill.translationX = 0f
                 pill.scaleX = 1f
                 if (cachedPrefs.bubbleDockEdge == BubbleDockEdge.RIGHT) {
-                    val screenW = resources.displayMetrics.widthPixels
-                    params.x = (screenW - handleWidthPx(cachedPrefs.bubbleSizeDp)).coerceAtLeast(0)
+                    params.x = currentBubblePlacement(
+                        edge = BubbleDockEdge.RIGHT,
+                        effectiveWidthOverride = handleWidthPx(cachedPrefs.bubbleSizeDp)
+                    ).x
                 }
                 safeUpdateLayout(bubble, params)
             }
@@ -1360,6 +1615,7 @@ class FloatingBubbleService : Service() {
                 val ctx = BubbleAccessibilityService.chatContextFlow.value
                 if (overlayHostView != null ||
                     screenOverlayView != null ||
+                    ctx.isSensitiveWindow ||
                     !ctx.isInActiveChat ||
                     isChatMuted(ctx) ||
                     System.currentTimeMillis() < pausedUntilMs ||
@@ -1478,7 +1734,8 @@ class FloatingBubbleService : Service() {
             selectedOverlayMetaTv = metaTv
 
             try {
-                windowManager.addView(wrapper, params)
+                val wm = windowManager ?: return
+                wm.addView(wrapper, params)
                 wrapper.animate()
                     .alpha(1f)
                     .translationY(0f)
@@ -1595,7 +1852,9 @@ class FloatingBubbleService : Service() {
 
         if (immediate) {
             view.animate().cancel()
-            try { windowManager.removeView(view) } catch (_: Exception) {}
+            try { windowManager?.removeViewImmediate(view) } catch (_: Exception) {
+                try { windowManager?.removeView(view) } catch (_: Exception) {}
+            }
         } else {
             val shift = if (selectedOverlayIsBottom) dpF(10f) else -dpF(10f)
             view.animate().cancel()
@@ -1605,7 +1864,7 @@ class FloatingBubbleService : Service() {
                 .setDuration(140L)
                 .setInterpolator(EASE_IN_EXIT)
                 .withEndAction {
-                    try { windowManager.removeView(view) } catch (_: Exception) {}
+                    try { windowManager?.removeView(view) } catch (_: Exception) {}
                 }
                 .start()
         }
@@ -1617,6 +1876,7 @@ class FloatingBubbleService : Service() {
             try {
                 if (!cachedPrefs.clipboardSnifferEnabled) return@OnPrimaryClipChangedListener
                 val ctx = BubbleAccessibilityService.chatContextFlow.value
+                if (ctx.isSensitiveWindow || System.currentTimeMillis() < pausedUntilMs) return@OnPrimaryClipChangedListener
                 if (cachedPrefs.chatOnlyMode && !ctx.isInActiveChat) return@OnPrimaryClipChangedListener
 
                 val clip = clipboard.primaryClip ?: return@OnPrimaryClipChangedListener
@@ -1724,7 +1984,8 @@ class FloatingBubbleService : Service() {
 
         clipboardPillView = row
         try {
-            windowManager.addView(row, params)
+            val wm = windowManager ?: return
+            wm.addView(row, params)
             row.animate()
                 .alpha(1f)
                 .translationY(0f)
@@ -1745,7 +2006,7 @@ class FloatingBubbleService : Service() {
     private fun dismissClipboardPreviewPill() {
         clipboardDismissJob?.cancel()
         clipboardPillView?.let {
-            try { windowManager.removeView(it) } catch (_: Exception) {}
+            try { windowManager?.removeView(it) } catch (_: Exception) {}
             clipboardPillView = null
         }
     }
@@ -1867,7 +2128,11 @@ class FloatingBubbleService : Service() {
 
             screenOverlayView = rootOverlay
             try {
-                windowManager.addView(rootOverlay, screenParams)
+                val wm = windowManager ?: run {
+                    screenOverlayView = null
+                    return@launch
+                }
+                wm.addView(rootOverlay, screenParams)
             } catch (_: Exception) {
                 screenOverlayView = null
                 return@launch
@@ -1951,11 +2216,16 @@ class FloatingBubbleService : Service() {
         p: OverlayPalette
     ) {
         badgesLayer.removeAllViews()
-        val screenW = resources.displayMetrics.widthPixels
-        val screenH = resources.displayMetrics.heightPixels
-        val maxBadgeW = (screenW - dp(32)).coerceAtMost(dp(280))
-        val minTop = statusBarTopPx() + dp(58)
-        val maxBottom = screenH - navBarBottomPx() - dp(76)
+        val display = currentDisplayBounds()
+        val anchor = currentAnchorBounds()
+        val isFloating = BubbleWindowPositioner.isFloatingOrMultiWindow(display, anchor)
+        val maxBadgeW = (anchor.width - dp(32)).coerceAtMost(dp(280)).coerceAtLeast(dp(120))
+        val minTop = if (isFloating) anchor.top + dp(56) else statusBarTopPx() + dp(58)
+        val maxBottom = if (isFloating) {
+            (anchor.bottom - dp(56)).coerceAtLeast(minTop + dp(40))
+        } else {
+            display.height - navBarBottomPx() - dp(76)
+        }
         val hMargin = dp(12)
         val vGap = dp(4)
 
@@ -2005,11 +2275,13 @@ class FloatingBubbleService : Service() {
 
         val placements = OverlayBadgePlacer.placeBadges(
             inputs = inputs,
-            screenWidth = screenW,
+            screenWidth = display.width,
             minTop = minTop,
             maxBottom = maxBottom,
             horizontalMargin = hMargin,
-            verticalGap = vGap
+            verticalGap = vGap,
+            minLeft = anchor.left,
+            maxRight = anchor.right
         )
 
         for (idx in candidates.indices) {
@@ -2038,7 +2310,9 @@ class FloatingBubbleService : Service() {
 
     private fun dismissScreenTranslationOverlay() {
         screenOverlayView?.let {
-            try { windowManager.removeView(it) } catch (_: Exception) {}
+            try { windowManager?.removeViewImmediate(it) } catch (_: Exception) {
+                try { windowManager?.removeView(it) } catch (_: Exception) {}
+            }
             screenOverlayView = null
         }
     }
@@ -2050,11 +2324,15 @@ class FloatingBubbleService : Service() {
         for (i in 0 until oldHost.childCount) {
             oldHost.getChildAt(i)?.animate()?.cancel()
         }
-        try { windowManager.removeView(oldHost) } catch (_: Exception) {}
+        try { windowManager?.removeViewImmediate(oldHost) } catch (_: Exception) {
+            try { windowManager?.removeView(oldHost) } catch (_: Exception) {}
+        }
     }
 
     private fun expandMessagesPopup() {
         if (overlayHostView != null) return
+        val ctx = BubbleAccessibilityService.chatContextFlow.value
+        if (ctx.isSensitiveWindow) return
         finishCollapsingHostImmediate()
         hidePill()
         dismissSelectedMessageOverlay(immediate = true)
@@ -2063,9 +2341,16 @@ class FloatingBubbleService : Service() {
         animateHandleSlideOut()
 
         val p = palette()
-        // Dock cleanly at the bottom keyboard zone (full width, leaves chat visible above!)
+        val display = currentDisplayBounds()
+        val anchor = currentAnchorBounds(ctx)
+        val sheetBounds = BubbleWindowPositioner.computeBottomSheetBounds(
+            displayBounds = display,
+            anchorBounds = anchor,
+            minSheetWidthPx = dp(280)
+        )
+        // Dock cleanly at the bottom keyboard zone (anchored to floating chat window width if floating)
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            if (sheetBounds.isFloatingAnchored) sheetBounds.widthPx else WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -2073,11 +2358,15 @@ class FloatingBubbleService : Service() {
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.FILL_HORIZONTAL
+            gravity = if (sheetBounds.isFloatingAnchored) {
+                Gravity.BOTTOM or Gravity.START
+            } else {
+                Gravity.BOTTOM or Gravity.FILL_HORIZONTAL
+            }
+            x = sheetBounds.x
             y = 0
         }
 
-        val ctx = BubbleAccessibilityService.chatContextFlow.value
         popupHostPackage = ctx.packageName
         val targetAppName = if (ctx.appName.isNotBlank()) ctx.appName else "Chat"
 
@@ -2132,7 +2421,16 @@ class FloatingBubbleService : Service() {
         sheetBundle.contentBody.translationY = dpF(12f)
 
         try {
-            windowManager.addView(host, params)
+            val wm = windowManager ?: run {
+                overlayHostView = null
+                overlaySheetView = null
+                overlayLogoView = null
+                overlayPopupParams = null
+                popupHostPackage = ""
+                applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value)
+                return
+            }
+            wm.addView(host, params)
         } catch (_: Exception) {
             overlayHostView = null
             overlaySheetView = null
@@ -2382,8 +2680,9 @@ class FloatingBubbleService : Service() {
         modeRow.addView(tabWrite)
         contentBody.addView(modeRow)
 
-        val screenH = resources.displayMetrics.heightPixels
-        val deckContentH = (screenH * 0.34f).toInt().coerceIn(dp(250), dp(340))
+        val displayH = currentDisplayBounds().height
+        val deckContentH = (displayH - statusBarTopPx() - navBarBottomPx() - dp(156))
+            .coerceIn(dp(130), dp(340))
 
         val readerContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3073,7 +3372,9 @@ class FloatingBubbleService : Service() {
 
         if (immediate || sheet == null) {
             sheet?.animate()?.cancel()
-            try { windowManager.removeView(host) } catch (_: Exception) {}
+            try { windowManager?.removeViewImmediate(host) } catch (_: Exception) {
+                try { windowManager?.removeView(host) } catch (_: Exception) {}
+            }
             applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value, animateEntrance = false)
         } else {
             isCollapsingPopup = true
@@ -3102,7 +3403,7 @@ class FloatingBubbleService : Service() {
                     if (collapsingHostView === host) {
                         collapsingHostView = null
                         isCollapsingPopup = false
-                        try { windowManager.removeView(host) } catch (_: Exception) {}
+                        try { windowManager?.removeView(host) } catch (_: Exception) {}
                         applyBubbleVisibility(BubbleAccessibilityService.chatContextFlow.value, animateEntrance = true)
                     }
                 }
@@ -3125,11 +3426,13 @@ class FloatingBubbleService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        _isPaused.value = false
         BubbleTileService.requestListeningState(applicationContext)
         super.onDestroy()
         snapAnimator?.cancel()
         previewHideJob?.cancel()
         pauseResumeJob?.cancel()
+        postStartRefreshJob?.cancel()
         undoHideJob?.cancel()
         handleResetJob?.cancel()
         autoEditJob?.cancel()
@@ -3146,12 +3449,7 @@ class FloatingBubbleService : Service() {
             clipboard?.removePrimaryClipChangedListener(it)
         }
 
-        finishCollapsingHostImmediate()
-        dismissSelectedMessageOverlay(immediate = true)
-        bubbleView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        overlayHostView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        screenOverlayView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        clipboardPillView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        detachAllOverlaysImmediately()
         BubbleAccessibilityService.appendDiagnostic("[svc] bubble daemon stopped")
     }
 }
