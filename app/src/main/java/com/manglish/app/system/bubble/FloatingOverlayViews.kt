@@ -24,6 +24,19 @@ enum class HandleVisualState {
     ERROR
 }
 
+enum class MicVisualState {
+    IDLE,
+    LOADING,
+    LISTENING,
+    CONVERTING
+}
+
+object HandleHitZone {
+    fun isMicTouch(touchY: Float, viewHeight: Int, showMicButton: Boolean): Boolean {
+        return showMicButton && viewHeight > 0 && touchY >= (viewHeight * 0.5f)
+    }
+}
+
 /**
  * Reusable geometry helper for Bubble's interlocking twin-droplet brand mark.
  */
@@ -227,10 +240,15 @@ class DotMatrixHandleView(context: Context) : View(context) {
     private var lensColor: Int = Color.parseColor("#2B1E1A")
     private var okColor: Int = Color.parseColor("#8AC492")
     private var errColor: Int = Color.parseColor("#D96B5E")
+    private var surfaceAltColor: Int = Color.parseColor("#2B2221")
+    private var onAccentColor: Int = Color.parseColor("#140E0E")
 
     private var dockEdge: BubbleDockEdge = BubbleDockEdge.RIGHT
     private var detached: Boolean = false
+    private var showMicButton: Boolean = true
     private var visualState: HandleVisualState = HandleVisualState.IDLE
+    private var micVisualState: MicVisualState = MicVisualState.IDLE
+    private var micLevel: Float = 0f
     private var phase: Float = 0f
     private var spinAnimator: ValueAnimator? = null
 
@@ -239,6 +257,11 @@ class DotMatrixHandleView(context: Context) : View(context) {
     private val primaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val amberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val micGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val statusStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -261,7 +284,9 @@ class DotMatrixHandleView(context: Context) : View(context) {
         amber: Int,
         lens: Int,
         ok: Int,
-        err: Int
+        err: Int,
+        surfaceAlt: Int = Color.parseColor("#2B2221"),
+        onAccent: Int = Color.parseColor("#140E0E")
     ) {
         bgColor = bg
         strokeColor = border
@@ -270,8 +295,18 @@ class DotMatrixHandleView(context: Context) : View(context) {
         lensColor = lens
         okColor = ok
         errColor = err
+        surfaceAltColor = surfaceAlt
+        onAccentColor = onAccent
         invalidate()
     }
+
+    fun setShowMicButton(show: Boolean) {
+        if (showMicButton == show) return
+        showMicButton = show
+        invalidate()
+    }
+
+    fun isMicZone(touchY: Float): Boolean = HandleHitZone.isMicTouch(touchY, height, showMicButton)
 
     fun setDockEdge(edge: BubbleDockEdge, isDetached: Boolean) {
         if (dockEdge == edge && detached == isDetached) return
@@ -289,13 +324,40 @@ class DotMatrixHandleView(context: Context) : View(context) {
     fun setVisualState(state: HandleVisualState) {
         if (visualState == state) return
         visualState = state
-        if (state == HandleVisualState.LOADING) {
-            startSpin()
+        syncAnimatorState()
+        invalidate()
+    }
+
+    fun setMicVisualState(state: MicVisualState) {
+        if (micVisualState == state) return
+        micVisualState = state
+        if (state == MicVisualState.IDLE) {
+            micLevel = 0f
+        }
+        syncAnimatorState()
+        invalidate()
+    }
+
+    fun setMicLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        if (kotlin.math.abs(micLevel - clamped) < 0.02f) return
+        micLevel = clamped
+        if (micVisualState == MicVisualState.LISTENING) {
+            invalidate()
+        }
+    }
+
+    private fun syncAnimatorState() {
+        val needsSpin = visualState == HandleVisualState.LOADING ||
+            micVisualState == MicVisualState.LOADING ||
+            micVisualState == MicVisualState.LISTENING ||
+            micVisualState == MicVisualState.CONVERTING
+        if (needsSpin) {
+            if (spinAnimator?.isRunning != true) startSpin()
         } else {
             stopSpin()
             phase = 0f
         }
-        invalidate()
     }
 
     private fun startSpin() {
@@ -331,7 +393,7 @@ class DotMatrixHandleView(context: Context) : View(context) {
         val sw = dp(1f)
         strokePaint.strokeWidth = sw
         val inset = sw / 2f
-        val r = dp(15f)
+        val r = if (showMicButton) w / 2f else dp(15f)
 
         val radii = when {
             detached || dockEdge == BubbleDockEdge.FREE -> floatArrayOf(r, r, r, r, r, r, r, r)
@@ -349,30 +411,115 @@ class DotMatrixHandleView(context: Context) : View(context) {
         bgPaint.color = bgColor
         canvas.drawPath(shapePath, bgPaint)
 
-        strokePaint.color = when (visualState) {
-            HandleVisualState.SUCCESS -> okColor
-            HandleVisualState.ERROR -> errColor
-            HandleVisualState.LOADING -> amberColor
-            HandleVisualState.IDLE -> strokeColor
+        strokePaint.color = when {
+            micVisualState == MicVisualState.LISTENING -> errColor
+            micVisualState == MicVisualState.LOADING || micVisualState == MicVisualState.CONVERTING -> amberColor
+            visualState == HandleVisualState.SUCCESS -> okColor
+            visualState == HandleVisualState.ERROR -> errColor
+            visualState == HandleVisualState.LOADING -> amberColor
+            else -> strokeColor
         }
         canvas.drawPath(shapePath, strokePaint)
 
-        when (visualState) {
-            HandleVisualState.SUCCESS -> drawCheckMark(canvas, w, h)
-            HandleVisualState.ERROR -> drawExclamationMark(canvas, w, h)
-            HandleVisualState.IDLE, HandleVisualState.LOADING -> drawTwinBubbleMark(canvas, w, h)
+        if (!showMicButton) {
+            when (visualState) {
+                HandleVisualState.SUCCESS -> drawCheckMark(canvas, w / 2f, h / 2f, minOf(w, h) * 0.22f)
+                HandleVisualState.ERROR -> drawExclamationMark(canvas, w / 2f, h / 2f, minOf(w, h) * 0.24f)
+                HandleVisualState.IDLE, HandleVisualState.LOADING -> drawTwinBubbleMark(canvas, w / 2f, h / 2f, minOf(w, h) * 0.72f)
+            }
+            return
         }
-    }
 
-    private fun drawTwinBubbleMark(canvas: Canvas, w: Float, h: Float) {
-        val side = minOf(w, h) * 0.72f
+        // Grammarly-style dual vertical dock: Bubble button on top, Mic button on bottom
         val shiftX = when {
             !detached && dockEdge == BubbleDockEdge.RIGHT -> dp(1.2f)
             !detached && dockEdge == BubbleDockEdge.LEFT -> -dp(1.2f)
             else -> 0f
         }
-        val ox = (w - side) / 2f + shiftX
-        val oy = (h - side) / 2f
+        val cx = w / 2f + shiftX
+        val slotH = h / 2f
+        val btnR = minOf(w, slotH) * 0.37f
+        val topCy = h * 0.265f
+        val botCy = h * 0.735f
+
+        // Top Bubble badge backdrop + mark
+        primaryPaint.color = surfaceAltColor
+        canvas.drawCircle(cx, topCy, btnR, primaryPaint)
+        when (visualState) {
+            HandleVisualState.SUCCESS -> drawCheckMark(canvas, cx, topCy, btnR * 0.56f)
+            HandleVisualState.ERROR -> drawExclamationMark(canvas, cx, topCy, btnR * 0.58f)
+            HandleVisualState.IDLE, HandleVisualState.LOADING -> drawTwinBubbleMark(canvas, cx, topCy, btnR * 1.48f)
+        }
+
+        // Subtle divider between top & bottom zones
+        strokePaint.color = strokeColor
+        strokePaint.strokeWidth = dp(0.75f)
+        val divHalf = btnR * 0.65f
+        canvas.drawLine(cx - divHalf, h / 2f, cx + divHalf, h / 2f, strokePaint)
+
+        // Bottom circular Mic button
+        drawMicButton(canvas, cx, botCy, btnR)
+    }
+
+    private fun drawMicButton(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+        when (micVisualState) {
+            MicVisualState.LISTENING -> {
+                val pulse = ((sin(phase.toDouble()).toFloat() + 1f) * 0.5f)
+                val haloR = radius * (1.06f + 0.16f * micLevel + 0.08f * pulse)
+                primaryPaint.color = Color.argb(72, Color.red(errColor), Color.green(errColor), Color.blue(errColor))
+                canvas.drawCircle(cx, cy, haloR, primaryPaint)
+
+                primaryPaint.color = errColor
+                canvas.drawCircle(cx, cy, radius, primaryPaint)
+
+                // White rounded stop square
+                val half = radius * 0.30f
+                dropletRect.set(cx - half, cy - half, cx + half, cy + half)
+                amberPaint.color = Color.WHITE
+                canvas.drawRoundRect(dropletRect, dp(2.5f), dp(2.5f), amberPaint)
+            }
+            MicVisualState.LOADING, MicVisualState.CONVERTING -> {
+                primaryPaint.color = amberColor
+                canvas.drawCircle(cx, cy, radius, primaryPaint)
+
+                val pulse = ((sin(phase.toDouble()).toFloat() + 1f) * 0.5f)
+                val dotR = radius * 0.11f
+                val gap = radius * 0.30f
+                amberPaint.color = onAccentColor
+                canvas.drawCircle(cx - gap, cy + (pulse - 0.5f) * dp(2f), dotR, amberPaint)
+                canvas.drawCircle(cx, cy + (0.5f - pulse) * dp(2f), dotR, amberPaint)
+                canvas.drawCircle(cx + gap, cy + (pulse - 0.5f) * dp(2f), dotR, amberPaint)
+            }
+            MicVisualState.IDLE -> {
+                primaryPaint.color = inkColor
+                canvas.drawCircle(cx, cy, radius, primaryPaint)
+
+                // Crisp vector microphone glyph
+                val capW = radius * 0.34f
+                val capTop = cy - radius * 0.44f
+                val capBottom = cy + radius * 0.06f
+                dropletRect.set(cx - capW / 2f, capTop, cx + capW / 2f, capBottom)
+                amberPaint.color = onAccentColor
+                canvas.drawRoundRect(dropletRect, capW / 2f, capW / 2f, amberPaint)
+
+                micGlyphPaint.color = onAccentColor
+                micGlyphPaint.strokeWidth = dp(1.65f)
+                val arcW = radius * 0.62f
+                dropletRect.set(cx - arcW / 2f, cy - radius * 0.18f, cx + arcW / 2f, cy + radius * 0.24f)
+                canvas.drawArc(dropletRect, 0f, 180f, false, micGlyphPaint)
+
+                // Stem + base foot
+                val stemTop = cy + radius * 0.24f
+                val stemBottom = cy + radius * 0.44f
+                canvas.drawLine(cx, stemTop, cx, stemBottom, micGlyphPaint)
+                canvas.drawLine(cx - radius * 0.22f, stemBottom, cx + radius * 0.22f, stemBottom, micGlyphPaint)
+            }
+        }
+    }
+
+    private fun drawTwinBubbleMark(canvas: Canvas, cx: Float, cy: Float, side: Float) {
+        val ox = cx - side / 2f
+        val oy = cy - side / 2f
         val u = side / 72f
 
         val pulseOffset = if (visualState == HandleVisualState.LOADING) {
@@ -409,26 +556,20 @@ class DotMatrixHandleView(context: Context) : View(context) {
         canvas.clipPath(leftPath)
         canvas.clipPath(rightPath)
         lensPaint.color = lensColor
-        canvas.drawRect(0f, 0f, w, h, lensPaint)
+        canvas.drawRect(ox, oy, ox + side, oy + side, lensPaint)
         canvas.restore()
     }
 
-    private fun drawCheckMark(canvas: Canvas, w: Float, h: Float) {
+    private fun drawCheckMark(canvas: Canvas, cx: Float, cy: Float, s: Float) {
         statusStrokePaint.color = okColor
         statusStrokePaint.strokeWidth = dp(2.2f)
-        val cx = w / 2f
-        val cy = h / 2f
-        val s = minOf(w, h) * 0.22f
         canvas.drawLine(cx - s, cy + s * 0.1f, cx - s * 0.2f, cy + s * 0.85f, statusStrokePaint)
         canvas.drawLine(cx - s * 0.2f, cy + s * 0.85f, cx + s * 1.05f, cy - s * 0.7f, statusStrokePaint)
     }
 
-    private fun drawExclamationMark(canvas: Canvas, w: Float, h: Float) {
+    private fun drawExclamationMark(canvas: Canvas, cx: Float, cy: Float, s: Float) {
         statusStrokePaint.color = errColor
         statusStrokePaint.strokeWidth = dp(2.2f)
-        val cx = w / 2f
-        val cy = h / 2f
-        val s = minOf(w, h) * 0.24f
         canvas.drawLine(cx, cy - s, cx, cy + s * 0.25f, statusStrokePaint)
         primaryPaint.color = errColor
         canvas.drawCircle(cx, cy + s * 0.9f, dp(1.6f), primaryPaint)

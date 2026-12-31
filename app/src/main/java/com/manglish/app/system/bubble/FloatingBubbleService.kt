@@ -65,6 +65,7 @@ import com.manglish.app.domain.model.ConversionResult
 import com.manglish.app.domain.model.TranslationDirection
 import com.manglish.app.engine.mapper.BidirectionalDictionary
 import com.manglish.app.engine.mapper.BidirectionalLocalEngine
+import com.manglish.app.engine.mapper.MalayalamTransliterator
 import com.manglish.app.engine.normalizer.ChatTextCleaner
 import com.manglish.app.system.accessibility.BubbleAccessibilityService
 import com.manglish.app.system.accessibility.ChatScreenClassifier
@@ -210,10 +211,13 @@ class FloatingBubbleService : Service() {
     private var lastAppliedEdge: BubbleDockEdge? = null
     private var lastAppliedYPercent: Float = -1f
     private var lastAppliedXPercent: Float = -1f
+    private var lastAppliedShowMic: Boolean? = null
     private var lastAppliedAnchorBounds: ScreenBounds = ScreenBounds.EMPTY
     private var isBubbleAttached: Boolean = false
     private var postStartRefreshJob: Job? = null
     private var isMicFgsActive: Boolean = false
+    private var isFloatingMicDictating: Boolean = false
+    private var floatingVoiceConvertJob: Job? = null
 
     private var bubbleView: LinearLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -275,8 +279,13 @@ class FloatingBubbleService : Service() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun dpF(value: Float): Float = value * resources.displayMetrics.density
 
-    private fun handleWidthPx(sizeDp: Int): Int = dp((sizeDp * 0.78f).roundToInt().coerceIn(32, 48))
-    private fun handleHeightPx(sizeDp: Int): Int = dp((sizeDp * 1.04f).roundToInt().coerceIn(42, 68))
+    private fun handleWidthPx(sizeDp: Int, showMic: Boolean = cachedPrefs.floatingMicButtonEnabled): Int =
+        if (showMic) dp((sizeDp * 0.96f).roundToInt().coerceIn(38, 54))
+        else dp((sizeDp * 0.78f).roundToInt().coerceIn(32, 48))
+
+    private fun handleHeightPx(sizeDp: Int, showMic: Boolean = cachedPrefs.floatingMicButtonEnabled): Int =
+        if (showMic) dp((sizeDp * 1.92f).roundToInt().coerceIn(76, 108))
+        else dp((sizeDp * 1.04f).roundToInt().coerceIn(42, 68))
 
     private fun statusBarTopPx(): Int {
         val id = resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -698,6 +707,7 @@ class FloatingBubbleService : Service() {
                 val themeChanged = lastAppliedTheme != prefs.tuiTheme
                 val sizeChanged = lastAppliedSizeDp != prefs.bubbleSizeDp
                 val opacityChanged = lastAppliedOpacity != prefs.bubbleOpacity
+                val showMicChanged = lastAppliedShowMic != prefs.floatingMicButtonEnabled
                 val posChanged = lastAppliedEdge != prefs.bubbleDockEdge ||
                     abs(lastAppliedYPercent - prefs.bubbleYPercent) > 0.002f ||
                     abs(lastAppliedXPercent - prefs.bubbleXPercent) > 0.002f
@@ -706,10 +716,15 @@ class FloatingBubbleService : Service() {
                     lastAppliedTheme = prefs.tuiTheme
                     applyBubbleTheme()
                 }
-                if (sizeChanged || opacityChanged) {
+                if (sizeChanged || opacityChanged || showMicChanged) {
                     lastAppliedSizeDp = prefs.bubbleSizeDp
                     lastAppliedOpacity = prefs.bubbleOpacity
+                    lastAppliedShowMic = prefs.floatingMicButtonEnabled
+                    handleView?.setShowMicButton(prefs.floatingMicButtonEnabled)
                     applyBubbleSizeAndOpacity(prefs.bubbleSizeDp, prefs.bubbleOpacity)
+                    if (showMicChanged && !isDragging) {
+                        repositionBubbleToCurrentAnchor()
+                    }
                 }
                 if (posChanged && !isDragging) {
                     lastAppliedEdge = prefs.bubbleDockEdge
@@ -808,10 +823,14 @@ class FloatingBubbleService : Service() {
     }
 
     private fun stopVoiceDictationIfActive() {
+        floatingVoiceConvertJob?.cancel()
+        floatingVoiceConvertJob = null
         val engine = TinyAsrVoiceEngine.shared(applicationContext)
         if (engine.isActive) {
             engine.cancelListening()
         }
+        isFloatingMicDictating = false
+        handleView?.setMicVisualState(MicVisualState.IDLE)
         if (isMicFgsActive) {
             setMicrophoneFgsActive(false)
         }
@@ -992,7 +1011,8 @@ class FloatingBubbleService : Service() {
 
         val handle = DotMatrixHandleView(this).apply {
             layoutParams = LinearLayout.LayoutParams(wPx, hPx)
-            applyPalette(p.handleBg, p.borderStrong, p.ink, p.amber, p.lens, p.ok, p.err)
+            applyPalette(p.handleBg, p.borderStrong, p.ink, p.amber, p.lens, p.ok, p.err, p.surfaceAlt, p.onAccent)
+            setShowMicButton(cachedPrefs.floatingMicButtonEnabled)
             setDockEdge(cachedPrefs.bubbleDockEdge, isDetached = false)
             isClickable = true
             isFocusable = false
@@ -1061,10 +1081,13 @@ class FloatingBubbleService : Service() {
 
         pill.setOnClickListener {
             if (isDragging) return@setOnClickListener
-            if (isShowingUndoPill) {
-                performUndoLastEdit()
-            } else if (currentSmartTranslatedText.isNotBlank()) {
-                applySmartPillText()
+            when {
+                isFloatingMicDictating -> {
+                    stopVoiceDictationIfActive()
+                    hidePill()
+                }
+                isShowingUndoPill -> performUndoLastEdit()
+                currentSmartTranslatedText.isNotBlank() -> applySmartPillText()
             }
         }
 
@@ -1101,14 +1124,25 @@ class FloatingBubbleService : Service() {
         var startParamX = 0
         var startParamY = 0
         var longPressTriggered = false
+        var touchedMicZone = false
 
         val longPressRunnable = Runnable {
             if (!isDragging) {
                 longPressTriggered = true
                 vibrateMs(22)
                 handle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(90).setInterpolator(EASE_OUT).start()
-                dismissSelectedMessageOverlay(immediate = true)
-                showScreenTranslationOverlay()
+                if (touchedMicZone) {
+                    val next = if (cachedPrefs.voiceLanguage == "en") "ml" else "en"
+                    serviceScope.launch { preferencesRepository.setVoiceLanguage(next) }
+                    Toast.makeText(
+                        this@FloatingBubbleService,
+                        if (next == "ml") "Voice: Malayalam" else "Voice: English",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    dismissSelectedMessageOverlay(immediate = true)
+                    showScreenTranslationOverlay()
+                }
             }
         }
 
@@ -1125,6 +1159,7 @@ class FloatingBubbleService : Service() {
                     startParamY = params.y
                     isDragging = false
                     longPressTriggered = false
+                    touchedMicZone = handle.isMicZone(event.y)
                     handle.animate().scaleX(0.92f).scaleY(0.92f).setDuration(85).setInterpolator(EASE_OUT).start()
                     mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
                     true
@@ -1197,7 +1232,11 @@ class FloatingBubbleService : Service() {
                             preferencesRepository.setBubblePosition(snap.edge, snap.yPercent, snap.xPercent)
                         }
                     } else if (!longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
-                        onShortTapBubble()
+                        if (touchedMicZone) {
+                            onTapFloatingMicButton()
+                        } else {
+                            onShortTapBubble()
+                        }
                     }
                     true
                 }
@@ -1248,6 +1287,10 @@ class FloatingBubbleService : Service() {
     }
 
     private fun onShortTapBubble() {
+        if (isFloatingMicDictating) {
+            stopVoiceDictationIfActive()
+            hidePill()
+        }
         dismissSelectedMessageOverlay(immediate = true)
         val ctx = BubbleAccessibilityService.chatContextFlow.value
         val typed = ctx.inputText.trim()
@@ -1261,6 +1304,154 @@ class FloatingBubbleService : Service() {
         } else {
             expandMessagesPopup()
         }
+    }
+
+    private fun showVoiceStatusPill(message: String, showCancel: Boolean) {
+        val pill = pillView ?: return
+        val bubble = bubbleView ?: return
+        val params = bubbleParams ?: return
+        val handle = handleView ?: return
+        if (!isBubbleAttached) return
+
+        isShowingUndoPill = false
+        undoHideJob?.cancel()
+        pillDirTv?.visibility = View.GONE
+        pillTextTv?.text = message
+        pillSetTv?.text = if (showCancel) "  ×" else ""
+
+        val onRightEdge = cachedPrefs.bubbleDockEdge != BubbleDockEdge.LEFT
+        arrangePillSide(bubble, handle, pill, onLeft = onRightEdge)
+        pill.animate().cancel()
+        pill.visibility = View.VISIBLE
+        pill.alpha = 1f
+        pill.translationX = 0f
+        pill.scaleX = 1f
+        if (onRightEdge) {
+            bubble.post {
+                val w = bubble.width.takeIf { it > 0 } ?: handleWidthPx(cachedPrefs.bubbleSizeDp)
+                params.x = currentBubblePlacement(edge = BubbleDockEdge.RIGHT, effectiveWidthOverride = w).x
+                safeUpdateLayout(bubble, params)
+            }
+        }
+        safeUpdateLayout(bubble, params)
+    }
+
+    private fun onTapFloatingMicButton() {
+        val voiceEngine = TinyAsrVoiceEngine.shared(applicationContext)
+        val lang = VoiceLanguage.fromCode(cachedPrefs.voiceLanguage)
+
+        if (voiceEngine.isActive) {
+            handleView?.setMicVisualState(MicVisualState.CONVERTING)
+            showVoiceStatusPill("Finishing...", showCancel = true)
+            voiceEngine.stopListening()
+            return
+        }
+
+        if (!voiceEngine.hasRecordPermission() || !TinyAsrModelManager.isReady(applicationContext, lang)) {
+            val msg = if (!voiceEngine.hasRecordPermission()) {
+                "Grant Microphone permission in Voice Dictation."
+            } else {
+                "Download ${lang.label} model in Voice Dictation."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra(MainActivity.EXTRA_OPEN_VOICE_DICTATION, true)
+                    }
+                )
+            } catch (_: Exception) {}
+            return
+        }
+
+        dismissSelectedMessageOverlay(immediate = true)
+        vibrateMs(18)
+        setMicrophoneFgsActive(true)
+        isFloatingMicDictating = true
+        floatingVoiceConvertJob?.cancel()
+        handleView?.setMicVisualState(MicVisualState.LOADING)
+        showVoiceStatusPill("Loading ${lang.code.uppercase()}...", showCancel = true)
+
+        var receivedFinal = false
+        voiceEngine.startListening(
+            language = lang,
+            scope = serviceScope,
+            onLevel = { lvl ->
+                if (isFloatingMicDictating) {
+                    handleView?.setMicVisualState(MicVisualState.LISTENING)
+                    handleView?.setMicLevel(lvl)
+                }
+            },
+            onLiveTranscript = { live ->
+                if (isFloatingMicDictating) {
+                    handleView?.setMicVisualState(MicVisualState.LISTENING)
+                    showVoiceStatusPill(live, showCancel = true)
+                }
+            },
+            onFinalTranscript = { rawTranscript ->
+                receivedFinal = true
+                handleView?.setMicVisualState(MicVisualState.CONVERTING)
+                showVoiceStatusPill("Converting...", showCancel = true)
+                floatingVoiceConvertJob = serviceScope.launch {
+                    val dir = cachedPrefs.voiceOutputTarget
+                    val res = withTimeoutOrNull(12_000L) {
+                        buildEngine().convert(
+                            ConversionRequest(
+                                rawText = rawTranscript,
+                                direction = dir,
+                                preserveChatStyle = cachedPrefs.preserveChatPersonality,
+                                allowAiFallback = cachedPrefs.isAiFallbackEnabled,
+                                timeoutMs = 7000L
+                            )
+                        )
+                    }
+                    val converted = when {
+                        res is ConversionResult.Success && res.outputText.isNotBlank() &&
+                            !MultiTierConversionEngine.containsMalayalamScript(res.outputText) -> res.outputText.trim()
+                        MalayalamTransliterator.containsMalayalam(rawTranscript) ->
+                            MalayalamTransliterator.transliterate(rawTranscript)
+                        else -> rawTranscript.trim()
+                    }
+
+                    isFloatingMicDictating = false
+                    handleView?.setMicVisualState(MicVisualState.IDLE)
+                    setMicrophoneFgsActive(false)
+
+                    if (converted.isBlank()) {
+                        hidePill()
+                        return@launch
+                    }
+
+                    val existing = BubbleAccessibilityService.instance?.getCurrentChatInputText().orEmpty().trim()
+                    val hasExisting = existing.isNotEmpty() && !ChatScreenClassifier.isPlaceholderOrHint(existing)
+                    val finalInsert = if (hasExisting) "$existing $converted" else converted
+                    val ok = BubbleAccessibilityService.instance?.replaceTargetAppText(finalInsert) ?: false
+                    if (ok) {
+                        vibrateMs(20)
+                        flashHandleState(HandleVisualState.SUCCESS)
+                        preferencesRepository.addHistoryEntry(rawTranscript, converted, "VOICE")
+                        if (hasExisting) {
+                            showUndoPill(existing)
+                        } else {
+                            hidePill()
+                        }
+                    } else {
+                        copySafely(converted, BubbleAccessibilityService.CLIPBOARD_LABEL_AUTO_EDIT)
+                        Toast.makeText(this@FloatingBubbleService, "Copied dictated text.", Toast.LENGTH_SHORT).show()
+                        hidePill()
+                    }
+                }
+            },
+            onFinished = {
+                setMicrophoneFgsActive(false)
+                if (!receivedFinal) {
+                    isFloatingMicDictating = false
+                    handleView?.setMicVisualState(MicVisualState.IDLE)
+                    hidePill()
+                }
+            }
+        )
     }
 
     private fun performOneTapAutoEdit(originalText: String) {
@@ -1335,7 +1526,7 @@ class FloatingBubbleService : Service() {
 
     private fun applyBubbleTheme() {
         val p = palette()
-        handleView?.applyPalette(p.handleBg, p.borderStrong, p.ink, p.amber, p.lens, p.ok, p.err)
+        handleView?.applyPalette(p.handleBg, p.borderStrong, p.ink, p.amber, p.lens, p.ok, p.err, p.surfaceAlt, p.onAccent)
         pillView?.background = rectDrawable(p.handleBg, p.borderStrong, 1f, 12f)
         pillDirTv?.setTextColor(p.amber)
         pillTextTv?.setTextColor(p.ink)
@@ -1474,6 +1665,9 @@ class FloatingBubbleService : Service() {
                 pillRefreshFlow
             ) { raw, _ -> raw }
                 .collectLatest { raw ->
+                    if (isFloatingMicDictating) {
+                        return@collectLatest
+                    }
                     if (isShowingUndoPill && raw.isNotBlank() && !raw.equals(lastUndoOriginalText, ignoreCase = true)) {
                         // Keep the undo pill alive right after replacement
                         return@collectLatest

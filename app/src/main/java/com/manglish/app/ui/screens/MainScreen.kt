@@ -40,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -111,6 +112,7 @@ private fun readPermissionSnapshot(context: Context): PermissionSnapshot {
 fun MainScreen(
     preferencesRepository: UserPreferencesRepository,
     prefs: UserPreferences = UserPreferences(),
+    openVoiceSetupTrigger: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -121,6 +123,13 @@ fun MainScreen(
     var subRoute by remember { mutableStateOf(SubRoute.NONE) }
     var workbenchInput by remember { mutableStateOf("") }
     var perms by remember { mutableStateOf(readPermissionSnapshot(context)) }
+
+    LaunchedEffect(openVoiceSetupTrigger) {
+        if (openVoiceSetupTrigger > 0) {
+            currentTab = RootTab.SETTINGS
+            subRoute = SubRoute.VOICE_DICTATION
+        }
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->

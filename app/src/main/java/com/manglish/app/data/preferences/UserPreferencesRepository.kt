@@ -77,7 +77,8 @@ data class UserPreferences(
     val tuiTheme: TuiThemeMode = TuiThemeMode.OBSIDIAN_AMBER,
     val recentHistory: List<TranslationHistoryEntry> = emptyList(),
     val voiceLanguage: String = "ml",
-    val voiceOutputTarget: TranslationDirection = TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+    val voiceOutputTarget: TranslationDirection = TranslationDirection.FORCE_ENGLISH_TO_MANGLISH,
+    val floatingMicButtonEnabled: Boolean = true
 ) {
     fun activeGeminiKeys(): List<String> =
         (geminiApiKeys + listOf(customApiKey)).map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -137,6 +138,7 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_RECENT_HISTORY = stringPreferencesKey("recent_history_json")
         private val KEY_VOICE_LANGUAGE = stringPreferencesKey("voice_language")
         private val KEY_VOICE_OUTPUT_TARGET = stringPreferencesKey("voice_output_target")
+        private val KEY_FLOATING_MIC_BUTTON = booleanPreferencesKey("floating_mic_button_enabled")
 
         fun parseKeyList(json: String?): List<String> {
             if (json.isNullOrBlank()) return emptyList()
@@ -322,7 +324,8 @@ class UserPreferencesRepository(private val context: Context) {
             tuiTheme = themeMode,
             recentHistory = parseHistory(preferences[KEY_RECENT_HISTORY]),
             voiceLanguage = voiceLanguage,
-            voiceOutputTarget = voiceOutputTarget
+            voiceOutputTarget = voiceOutputTarget,
+            floatingMicButtonEnabled = preferences[KEY_FLOATING_MIC_BUTTON] ?: true
         )
     }
 
@@ -522,5 +525,9 @@ class UserPreferencesRepository(private val context: Context) {
             TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
         }
         context.dataStore.edit { it[KEY_VOICE_OUTPUT_TARGET] = safe.name }
+    }
+
+    suspend fun setFloatingMicButtonEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_FLOATING_MIC_BUTTON] = enabled }
     }
 }

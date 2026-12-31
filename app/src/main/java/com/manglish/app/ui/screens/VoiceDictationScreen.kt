@@ -43,6 +43,7 @@ import com.manglish.app.system.voice.ModelDownloadState
 import com.manglish.app.system.voice.TinyAsrModelManager
 import com.manglish.app.system.voice.VoiceLanguage
 import com.manglish.app.ui.components.DottedLeaderRow
+import com.manglish.app.ui.components.DottedLeaderToggleRow
 import com.manglish.app.ui.components.MatrixActionButton
 import com.manglish.app.ui.components.MatrixSectionLabel
 import com.manglish.app.ui.components.MatrixSegmentedChoice
@@ -110,6 +111,13 @@ fun VoiceDictationScreen(
                         label = "MODEL STORAGE",
                         value = if (installedMb >= 0.1f) String.format("%.1f MB", installedMb) else "0 MB",
                         valueColor = p.inkMuted
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = p.border)
+                    DottedLeaderToggleRow(
+                        label = "FLOATING MIC BUTTON",
+                        subtitle = "Show quick mic below the floating bubble (hold mic to switch ML/EN)",
+                        checked = prefs.floatingMicButtonEnabled,
+                        onCheckedChange = { scope.launch { preferencesRepository.setFloatingMicButtonEnabled(it) } }
                     )
                 }
             }

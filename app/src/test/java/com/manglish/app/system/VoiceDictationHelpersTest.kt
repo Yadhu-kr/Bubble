@@ -1,5 +1,6 @@
 package com.manglish.app.system
 
+import com.manglish.app.system.bubble.HandleHitZone
 import com.manglish.app.system.voice.TinyAsrModelManager
 import com.manglish.app.system.voice.VoiceLanguage
 import com.manglish.app.system.voice.VoiceTranscriptAccumulator
@@ -46,5 +47,15 @@ class VoiceDictationHelpersTest {
         assertTrue(vadUrl.contains("TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"))
         assertTrue(mlUrl.endsWith("ta-te-kn-ml.tzf.gz"))
         assertTrue(enUrl.endsWith("en-fa.tzf.gz"))
+    }
+
+    @Test
+    fun `handle hit zone splits dual dock into top bubble and bottom mic`() {
+        assertTrue(!HandleHitZone.isMicTouch(touchY = 10f, viewHeight = 100, showMicButton = true))
+        assertTrue(!HandleHitZone.isMicTouch(touchY = 49f, viewHeight = 100, showMicButton = true))
+        assertTrue(HandleHitZone.isMicTouch(touchY = 50f, viewHeight = 100, showMicButton = true))
+        assertTrue(HandleHitZone.isMicTouch(touchY = 95f, viewHeight = 100, showMicButton = true))
+        assertTrue(!HandleHitZone.isMicTouch(touchY = 95f, viewHeight = 100, showMicButton = false))
+        assertTrue(!HandleHitZone.isMicTouch(touchY = 50f, viewHeight = 0, showMicButton = true))
     }
 }

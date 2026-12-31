@@ -1,5 +1,6 @@
 package com.manglish.app.ui
 
+import android.content.Intent
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.SystemClock
@@ -50,12 +51,29 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_OPEN_VOICE_DICTATION = "com.manglish.app.EXTRA_OPEN_VOICE_DICTATION"
+    }
+
+    private var openVoiceSetupTrigger by mutableStateOf(0)
+
     private val preferencesRepository by lazy {
         UserPreferencesRepository(applicationContext)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_VOICE_DICTATION, false)) {
+            openVoiceSetupTrigger++
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE_DICTATION, false) == true) {
+            openVoiceSetupTrigger++
+        }
 
         val cachedTheme = preferencesRepository.getCachedThemeSync()
         applyWindowChrome(cachedTheme)
@@ -129,7 +147,8 @@ class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         MainScreen(
                             preferencesRepository = preferencesRepository,
-                            prefs = prefs
+                            prefs = prefs,
+                            openVoiceSetupTrigger = openVoiceSetupTrigger
                         )
                         if (showLaunchReveal) {
                             BubbleLaunchOverlay(

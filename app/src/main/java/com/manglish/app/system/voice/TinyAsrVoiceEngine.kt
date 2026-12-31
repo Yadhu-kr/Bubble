@@ -116,6 +116,7 @@ class TinyAsrVoiceEngine private constructor(private val appContext: Context) {
         scope: CoroutineScope,
         onFinalTranscript: (String) -> Unit,
         onLiveTranscript: (String) -> Unit = {},
+        onLevel: (Float) -> Unit = {},
         onFinished: () -> Unit = {}
     ) {
         if (!hasRecordPermission()) {
@@ -204,9 +205,10 @@ class TinyAsrVoiceEngine private constructor(private val appContext: Context) {
                                 partialText = partial,
                                 level = level
                             )
-                            if (live.isNotEmpty()) {
-                                withContext(Dispatchers.Main) {
-                                    if (!isCancelled.get()) onLiveTranscript(live)
+                            withContext(Dispatchers.Main) {
+                                if (!isCancelled.get()) {
+                                    onLevel(level)
+                                    if (live.isNotEmpty()) onLiveTranscript(live)
                                 }
                             }
                         } else if (read < 0) {

@@ -135,6 +135,13 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(thickness = 1.dp, color = p.border)
                 DottedLeaderToggleRow(
+                    label = "FLOATING MIC BUTTON",
+                    subtitle = "Attach quick dictation button below the bubble",
+                    checked = prefs.floatingMicButtonEnabled,
+                    onCheckedChange = { scope.launch { preferencesRepository.setFloatingMicButtonEnabled(it) } }
+                )
+                HorizontalDivider(thickness = 1.dp, color = p.border)
+                DottedLeaderToggleRow(
                     label = "TYPING PREVIEW",
                     subtitle = "Inline translation suggestion while typing",
                     checked = prefs.smartTypingPillEnabled,
