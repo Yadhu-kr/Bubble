@@ -1,10 +1,15 @@
 package com.manglish.app.ui.screens
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,7 +31,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +63,10 @@ import com.manglish.app.ai.groq.GroqConversionProvider
 import com.manglish.app.engine.normalizer.ChatTextCleaner
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.system.network.NetworkMonitor
+import com.manglish.app.system.voice.TinyAsrModelManager
+import com.manglish.app.system.voice.TinyAsrVoiceEngine
+import com.manglish.app.system.voice.VoiceDictationState
+import com.manglish.app.system.voice.VoiceLanguage
 import com.manglish.app.ui.components.DottedLeaderRow
 import com.manglish.app.ui.components.MatrixActionButton
 import com.manglish.app.ui.components.MatrixSectionLabel
@@ -76,10 +87,16 @@ fun TranslateScreen(
     groqProvider: GroqConversionProvider,
     inputText: String,
     onInputTextChange: (String) -> Unit,
-    onOpenPhrasebook: () -> Unit
+    onOpenPhrasebook: () -> Unit,
+    onOpenVoiceDictation: () -> Unit
 ) {
     val p = TuiTheme.palette
     val scope = rememberCoroutineScope()
+    val voiceEngine = remember(context) { TinyAsrVoiceEngine.shared(context) }
+    val voiceState by voiceEngine.state.collectAsState()
+    var speakLang by remember(prefs.voiceLanguage) {
+        mutableStateOf(VoiceLanguage.fromCode(prefs.voiceLanguage))
+    }
 
     var outputText by remember { mutableStateOf("") }
     var latencyMs by remember { mutableLongStateOf(0L) }
@@ -87,6 +104,47 @@ fun TranslateScreen(
     var isError by remember { mutableStateOf(false) }
     var isTranslating by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf(TranslationDirection.AUTO) }
+
+    val startVoiceNow: () -> Unit = {
+        if (!TinyAsrModelManager.isReady(context, speakLang)) {
+            Toast.makeText(
+                context,
+                "Download the ${speakLang.label} TinyASR model in Settings → Voice Dictation.",
+                Toast.LENGTH_SHORT
+            ).show()
+            onOpenVoiceDictation()
+        } else {
+            voiceEngine.startListening(
+                language = speakLang,
+                scope = scope,
+                onLiveTranscript = { live -> onInputTextChange(live) },
+                onFinalTranscript = { finalText ->
+                    onInputTextChange(finalText)
+                    if (direction == TranslationDirection.AUTO) {
+                        direction = prefs.voiceOutputTarget
+                    }
+                }
+            )
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startVoiceNow()
+        } else {
+            Toast.makeText(context, "Microphone permission denied.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(voiceEngine) {
+        onDispose {
+            if (voiceEngine.isActive) {
+                voiceEngine.cancelListening()
+            }
+        }
+    }
 
     val phraseCount = remember(prefs.customPhrases) {
         BidirectionalDictionary.ENGLISH_TO_MANGLISH_PHRASES.size +
@@ -193,10 +251,16 @@ fun TranslateScreen(
                 ReticleViewport(
                     modifier = Modifier.defaultMinSize(minHeight = 140.dp),
                     captionLines = listOf(
-                        when {
-                            isTranslating -> "TRANSLATING..."
-                            tierLabel.isNotEmpty() -> "${latencyMs} MS · $tierLabel"
-                            else -> "MANGLISH <> ENGLISH"
+                        when (val vs = voiceState) {
+                            is VoiceDictationState.Loading -> "LOADING ${vs.language.code.uppercase()} MODEL..."
+                            is VoiceDictationState.Listening -> "LISTENING (${vs.language.code.uppercase()})..."
+                            is VoiceDictationState.Finalizing -> "FINISHING DICTATION..."
+                            is VoiceDictationState.Error -> "MIC ERR: ${vs.message.uppercase().take(26)}"
+                            VoiceDictationState.Idle -> when {
+                                isTranslating -> "TRANSLATING..."
+                                tierLabel.isNotEmpty() -> "${latencyMs} MS · $tierLabel"
+                                else -> "MANGLISH <> ENGLISH"
+                            }
                         }
                     )
                 ) {
@@ -294,10 +358,43 @@ fun TranslateScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val isListening = voiceState is VoiceDictationState.Listening ||
+                        voiceState is VoiceDictationState.Loading
+                    MatrixActionButton(
+                        label = if (isListening) "STOP ●" else "MIC (${speakLang.code.uppercase()})",
+                        primary = isListening,
+                        danger = isListening,
+                        onClick = {
+                            if (isListening) {
+                                voiceEngine.stopListening()
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) startVoiceNow()
+                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        modifier = Modifier.weight(1.1f)
+                    )
+                    MatrixActionButton(
+                        label = if (speakLang == VoiceLanguage.MALAYALAM) "ML ⇄" else "EN ⇄",
+                        primary = false,
+                        enabled = !isListening,
+                        onClick = {
+                            speakLang = if (speakLang == VoiceLanguage.MALAYALAM) {
+                                VoiceLanguage.ENGLISH
+                            } else {
+                                VoiceLanguage.MALAYALAM
+                            }
+                        },
+                        modifier = Modifier.weight(0.65f)
+                    )
                     MatrixActionButton(
                         label = "SWAP ⇅",
                         primary = false,
-                        enabled = outputText.isNotBlank() && !isError,
+                        enabled = outputText.isNotBlank() && !isError && !isListening,
                         onClick = {
                             val nextInput = outputText
                             direction = when (direction) {
@@ -307,7 +404,7 @@ fun TranslateScreen(
                             }
                             onInputTextChange(nextInput)
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(0.85f)
                     )
                     MatrixActionButton(
                         label = "SHARE",
@@ -320,7 +417,7 @@ fun TranslateScreen(
                             }
                             context.startActivity(Intent.createChooser(shareIntent, "Share translation"))
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(0.8f)
                     )
                 }
             }

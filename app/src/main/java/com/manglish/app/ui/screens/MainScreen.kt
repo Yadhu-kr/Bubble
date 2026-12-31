@@ -82,6 +82,7 @@ private enum class SubRoute {
     PHRASEBOOK,
     BUBBLE_LAYOUT,
     AI_ENGINE,
+    VOICE_DICTATION,
     DIAGNOSTICS
 }
 
@@ -360,6 +361,12 @@ fun MainScreen(
                         groqProvider = groqProvider,
                         onBack = { subRoute = SubRoute.NONE }
                     )
+                    SubRoute.VOICE_DICTATION -> VoiceDictationScreen(
+                        context = context,
+                        prefs = prefs,
+                        preferencesRepository = preferencesRepository,
+                        onBack = { subRoute = SubRoute.NONE }
+                    )
                     SubRoute.DIAGNOSTICS -> DiagnosticsScreen(
                         context = context,
                         prefs = prefs,
@@ -395,7 +402,11 @@ fun MainScreen(
                             groqProvider = groqProvider,
                             inputText = workbenchInput,
                             onInputTextChange = { workbenchInput = it },
-                            onOpenPhrasebook = { subRoute = SubRoute.PHRASEBOOK }
+                            onOpenPhrasebook = { subRoute = SubRoute.PHRASEBOOK },
+                            onOpenVoiceDictation = {
+                                currentTab = RootTab.SETTINGS
+                                subRoute = SubRoute.VOICE_DICTATION
+                            }
                         )
                         RootTab.APPS -> AppsScreen(
                             prefs = prefs,
@@ -417,6 +428,7 @@ fun MainScreen(
                             },
                             onOpenBubbleLayout = { subRoute = SubRoute.BUBBLE_LAYOUT },
                             onOpenAiEngine = { subRoute = SubRoute.AI_ENGINE },
+                            onOpenVoiceDictation = { subRoute = SubRoute.VOICE_DICTATION },
                             onOpenDiagnostics = { subRoute = SubRoute.DIAGNOSTICS },
                             onOpenOverlaySettings = ::openOverlayPermission,
                             onOpenA11ySettings = ::openA11ySettings,

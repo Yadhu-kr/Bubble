@@ -20,15 +20,23 @@ class BidirectionalLocalEngine(
         val startTime = System.currentTimeMillis()
         val raw = request.rawText.trim()
 
-        val detectedMode = when (request.direction) {
-            TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> LanguageMode.ENGLISH
-            TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> LanguageMode.MANGLISH
-            TranslationDirection.AUTO -> BidirectionalLanguageDetector.detect(raw)
-        }
-
-        val translated = when (detectedMode) {
-            LanguageMode.ENGLISH -> translateEnglishToManglish(raw)
-            LanguageMode.MANGLISH -> translateManglishToEnglish(raw)
+        val translated = if (MalayalamTransliterator.containsMalayalam(raw)) {
+            val manglish = MalayalamTransliterator.transliterate(raw)
+            if (request.direction == TranslationDirection.FORCE_MANGLISH_TO_ENGLISH) {
+                translateManglishToEnglish(manglish)
+            } else {
+                manglish
+            }
+        } else {
+            val detectedMode = when (request.direction) {
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> LanguageMode.ENGLISH
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> LanguageMode.MANGLISH
+                TranslationDirection.AUTO -> BidirectionalLanguageDetector.detect(raw)
+            }
+            when (detectedMode) {
+                LanguageMode.ENGLISH -> translateEnglishToManglish(raw)
+                LanguageMode.MANGLISH -> translateManglishToEnglish(raw)
+            }
         }
 
         val duration = System.currentTimeMillis() - startTime

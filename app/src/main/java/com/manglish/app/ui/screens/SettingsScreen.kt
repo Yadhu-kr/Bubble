@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +53,7 @@ import com.manglish.app.data.preferences.UserPreferences
 import com.manglish.app.data.preferences.UserPreferencesRepository
 import com.manglish.app.domain.engine.ApiKeyPool
 import com.manglish.app.system.clipboard.ClipboardHelper
+import com.manglish.app.system.voice.TinyAsrModelManager
 import com.manglish.app.ui.components.DottedLeaderRow
 import com.manglish.app.ui.components.DottedLeaderToggleRow
 import com.manglish.app.ui.components.MatrixActionButton
@@ -81,6 +83,7 @@ fun SettingsScreen(
     onClearCache: () -> Unit,
     onOpenBubbleLayout: () -> Unit,
     onOpenAiEngine: () -> Unit,
+    onOpenVoiceDictation: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenA11ySettings: () -> Unit,
@@ -88,6 +91,13 @@ fun SettingsScreen(
 ) {
     val p = TuiTheme.palette
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val readyVoiceLangs = remember(prefs.voiceLanguage) { TinyAsrModelManager.readyLanguages(context) }
+    val voiceSummary = when {
+        readyVoiceLangs.size == 2 -> "READY · ML+EN"
+        readyVoiceLangs.size == 1 -> "READY · ${readyVoiceLangs.first().code.uppercase()}"
+        else -> "DOWNLOAD"
+    }
 
     val engineSummary = when {
         !prefs.isAiFallbackEnabled -> "OFFLINE"
@@ -148,6 +158,14 @@ fun SettingsScreen(
                     value = engineSummary,
                     showChevron = true,
                     onClick = onOpenAiEngine
+                )
+                HorizontalDivider(thickness = 1.dp, color = p.border)
+                DottedLeaderRow(
+                    label = "VOICE DICTATION",
+                    value = voiceSummary,
+                    valueColor = if (readyVoiceLangs.isNotEmpty()) p.ok else p.inkMuted,
+                    showChevron = true,
+                    onClick = onOpenVoiceDictation
                 )
                 HorizontalDivider(thickness = 1.dp, color = p.border)
                 DottedLeaderToggleRow(
@@ -249,6 +267,13 @@ fun BubbleLayoutScreen(
     BackHandler(onBack = onBack)
     val p = TuiTheme.palette
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val readyVoiceLangs = remember(prefs.voiceLanguage) { TinyAsrModelManager.readyLanguages(context) }
+    val voiceSummary = when {
+        readyVoiceLangs.size == 2 -> "READY · ML+EN"
+        readyVoiceLangs.size == 1 -> "READY · ${readyVoiceLangs.first().code.uppercase()}"
+        else -> "DOWNLOAD"
+    }
 
     var localEdge by remember(prefs.bubbleDockEdge) { mutableStateOf(prefs.bubbleDockEdge) }
     var localY by remember(prefs.bubbleYPercent) { mutableFloatStateOf(prefs.bubbleYPercent) }
@@ -398,6 +423,13 @@ fun AiEngineScreen(
     BackHandler(onBack = onBack)
     val p = TuiTheme.palette
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val readyVoiceLangs = remember(prefs.voiceLanguage) { TinyAsrModelManager.readyLanguages(context) }
+    val voiceSummary = when {
+        readyVoiceLangs.size == 2 -> "READY · ML+EN"
+        readyVoiceLangs.size == 1 -> "READY · ${readyVoiceLangs.first().code.uppercase()}"
+        else -> "DOWNLOAD"
+    }
 
     val selectedChoice = when {
         !prefs.isAiFallbackEnabled -> EngineChoice.OFFLINE

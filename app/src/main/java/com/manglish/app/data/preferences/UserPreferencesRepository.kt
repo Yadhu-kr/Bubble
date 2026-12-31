@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.manglish.app.data.security.KeyCipher
+import com.manglish.app.domain.model.TranslationDirection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -74,7 +75,9 @@ data class UserPreferences(
     val mutedChats: Set<String> = emptySet(),
     val customPhrases: Map<String, String> = emptyMap(),
     val tuiTheme: TuiThemeMode = TuiThemeMode.OBSIDIAN_AMBER,
-    val recentHistory: List<TranslationHistoryEntry> = emptyList()
+    val recentHistory: List<TranslationHistoryEntry> = emptyList(),
+    val voiceLanguage: String = "ml",
+    val voiceOutputTarget: TranslationDirection = TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
 ) {
     fun activeGeminiKeys(): List<String> =
         (geminiApiKeys + listOf(customApiKey)).map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -132,6 +135,8 @@ class UserPreferencesRepository(private val context: Context) {
         private val KEY_CUSTOM_PHRASES = stringPreferencesKey("custom_phrases_json")
         private val KEY_TUI_THEME = stringPreferencesKey("tui_theme_mode")
         private val KEY_RECENT_HISTORY = stringPreferencesKey("recent_history_json")
+        private val KEY_VOICE_LANGUAGE = stringPreferencesKey("voice_language")
+        private val KEY_VOICE_OUTPUT_TARGET = stringPreferencesKey("voice_output_target")
 
         fun parseKeyList(json: String?): List<String> {
             if (json.isNullOrBlank()) return emptyList()
@@ -283,6 +288,14 @@ class UserPreferencesRepository(private val context: Context) {
             if (legacyGroqKey.isNotBlank()) listOf(legacyGroqKey) else emptyList()
         }
 
+        val voiceLanguage = preferences[KEY_VOICE_LANGUAGE]?.takeIf { it == "ml" || it == "en" } ?: "ml"
+        val voiceOutputTarget = preferences[KEY_VOICE_OUTPUT_TARGET]?.let { raw ->
+            runCatching { TranslationDirection.valueOf(raw) }.getOrNull()
+        }?.takeIf {
+            it == TranslationDirection.FORCE_ENGLISH_TO_MANGLISH ||
+                it == TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+        } ?: TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+
         UserPreferences(
             isAiFallbackEnabled = preferences[KEY_AI_FALLBACK] ?: true,
             preserveChatPersonality = preferences[KEY_PRESERVE_PERSONALITY] ?: true,
@@ -307,7 +320,9 @@ class UserPreferencesRepository(private val context: Context) {
             mutedChats = preferences[KEY_MUTED_CHATS] ?: emptySet(),
             customPhrases = parseCustomPhrases(preferences[KEY_CUSTOM_PHRASES]),
             tuiTheme = themeMode,
-            recentHistory = parseHistory(preferences[KEY_RECENT_HISTORY])
+            recentHistory = parseHistory(preferences[KEY_RECENT_HISTORY]),
+            voiceLanguage = voiceLanguage,
+            voiceOutputTarget = voiceOutputTarget
         )
     }
 
@@ -493,5 +508,19 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun clearHistory() {
         context.dataStore.edit { it.remove(KEY_RECENT_HISTORY) }
+    }
+
+    suspend fun setVoiceLanguage(code: String) {
+        val normalized = if (code.equals("en", ignoreCase = true)) "en" else "ml"
+        context.dataStore.edit { it[KEY_VOICE_LANGUAGE] = normalized }
+    }
+
+    suspend fun setVoiceOutputTarget(direction: TranslationDirection) {
+        val safe = if (direction == TranslationDirection.FORCE_MANGLISH_TO_ENGLISH) {
+            TranslationDirection.FORCE_MANGLISH_TO_ENGLISH
+        } else {
+            TranslationDirection.FORCE_ENGLISH_TO_MANGLISH
+        }
+        context.dataStore.edit { it[KEY_VOICE_OUTPUT_TARGET] = safe.name }
     }
 }

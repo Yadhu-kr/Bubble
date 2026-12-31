@@ -40,6 +40,7 @@ import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -74,6 +75,9 @@ import com.manglish.app.system.accessibility.SelectedChatMessage
 import com.manglish.app.system.clipboard.ClipboardHelper
 import com.manglish.app.system.network.NetworkMonitor
 import com.manglish.app.system.qs.BubbleTileService
+import com.manglish.app.system.voice.TinyAsrModelManager
+import com.manglish.app.system.voice.TinyAsrVoiceEngine
+import com.manglish.app.system.voice.VoiceLanguage
 import com.manglish.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -209,6 +213,7 @@ class FloatingBubbleService : Service() {
     private var lastAppliedAnchorBounds: ScreenBounds = ScreenBounds.EMPTY
     private var isBubbleAttached: Boolean = false
     private var postStartRefreshJob: Job? = null
+    private var isMicFgsActive: Boolean = false
 
     private var bubbleView: LinearLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -371,6 +376,7 @@ class FloatingBubbleService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        stopVoiceDictationIfActive()
         dismissScreenTranslationOverlay()
         dismissSelectedMessageOverlay(immediate = true)
         if (overlayHostView != null) {
@@ -785,7 +791,34 @@ class FloatingBubbleService : Service() {
         }
     }
 
+    private fun setMicrophoneFgsActive(active: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (isMicFgsActive == active) return
+        try {
+            val type = if (active) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID, buildServiceNotification(), type)
+            isMicFgsActive = active
+        } catch (e: Exception) {
+            BubbleAccessibilityService.appendDiagnostic("[voice] fgs mic=$active failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun stopVoiceDictationIfActive() {
+        val engine = TinyAsrVoiceEngine.shared(applicationContext)
+        if (engine.isActive) {
+            engine.cancelListening()
+        }
+        if (isMicFgsActive) {
+            setMicrophoneFgsActive(false)
+        }
+    }
+
     private fun detachAllOverlaysImmediately() {
+        stopVoiceDictationIfActive()
         batchTranslationJob?.cancel()
         snapshotLoadJob?.cancel()
         writeTranslationJob?.cancel()
@@ -2707,14 +2740,23 @@ class FloatingBubbleService : Service() {
         var writeCasualTone = cachedPrefs.preserveChatPersonality
         var writeDirection = TranslationDirection.AUTO
         var writeOutputText = ""
+        var writeVoiceLang = VoiceLanguage.fromCode(cachedPrefs.voiceLanguage)
+        val voiceEngine = TinyAsrVoiceEngine.shared(applicationContext)
 
-        val writeControlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val writeControlsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(32)
             ).apply { bottomMargin = dp(8) }
+        }
+        val writeControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
         val toneChip = TextView(this).apply {
             typeface = Typeface.MONOSPACE
@@ -2740,11 +2782,41 @@ class FloatingBubbleService : Service() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { rightMargin = dp(8) }
+        }
+        val voiceLangChip = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 8f)
+            setTextColor(p.ink)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { rightMargin = dp(8) }
+        }
+        val micChip = TextView(this).apply {
+            text = "MIC"
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rectDrawable(p.surface, p.borderStrong, 1f, 8f)
+            setTextColor(p.amber)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
             )
         }
         writeControlsRow.addView(toneChip)
         writeControlsRow.addView(dirChip)
-        writeContainer.addView(writeControlsRow)
+        writeControlsRow.addView(voiceLangChip)
+        writeControlsRow.addView(micChip)
+        writeControlsScroll.addView(writeControlsRow)
+        writeContainer.addView(writeControlsScroll)
 
         val writeInput = EditText(this).apply {
             hint = "Type reply in English or Manglish..."
@@ -2827,6 +2899,18 @@ class FloatingBubbleService : Service() {
                 TranslationDirection.FORCE_ENGLISH_TO_MANGLISH -> "DIR: EN → MG"
                 TranslationDirection.FORCE_MANGLISH_TO_ENGLISH -> "DIR: MG → EN"
             }
+            voiceLangChip.text = "SPEAK: ${writeVoiceLang.code.uppercase()}"
+        }
+        fun setMicVisualActive(active: Boolean) {
+            if (active) {
+                micChip.text = "STOP ●"
+                micChip.background = rectDrawable(p.err, p.err, 1f, 8f)
+                micChip.setTextColor(Color.WHITE)
+            } else {
+                micChip.text = "MIC"
+                micChip.background = rectDrawable(p.surface, p.borderStrong, 1f, 8f)
+                micChip.setTextColor(p.amber)
+            }
         }
         updateWriteChips()
 
@@ -2898,6 +2982,67 @@ class FloatingBubbleService : Service() {
             }
             updateWriteChips()
             scheduleWriteTranslate()
+        }
+        voiceLangChip.setOnClickListener {
+            if (voiceEngine.isActive) return@setOnClickListener
+            writeVoiceLang = if (writeVoiceLang == VoiceLanguage.MALAYALAM) {
+                VoiceLanguage.ENGLISH
+            } else {
+                VoiceLanguage.MALAYALAM
+            }
+            updateWriteChips()
+        }
+        micChip.setOnClickListener {
+            if (voiceEngine.isActive) {
+                voiceEngine.stopListening()
+                return@setOnClickListener
+            }
+            if (!voiceEngine.hasRecordPermission()) {
+                Toast.makeText(
+                    this@FloatingBubbleService,
+                    "Grant Microphone permission in Bubble → Settings → Voice Dictation",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+            if (!TinyAsrModelManager.isReady(applicationContext, writeVoiceLang)) {
+                Toast.makeText(
+                    this@FloatingBubbleService,
+                    "Download ${writeVoiceLang.label} pack in Bubble → Settings → Voice Dictation",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+            vibrateMs(18)
+            setMicrophoneFgsActive(true)
+            setMicVisualActive(true)
+            writePreviewTv.text = "Listening (${writeVoiceLang.code.uppercase()})..."
+            writePreviewTv.setTextColor(p.amber)
+            voiceEngine.startListening(
+                language = writeVoiceLang,
+                scope = serviceScope,
+                onLiveTranscript = { live ->
+                    if (overlayHostView != null) {
+                        writeInput.setText(live)
+                        writeInput.setSelection(live.length.coerceAtMost(writeInput.text?.length ?: 0))
+                    }
+                },
+                onFinalTranscript = { finalText ->
+                    if (overlayHostView != null) {
+                        if (writeDirection == TranslationDirection.AUTO) {
+                            writeDirection = cachedPrefs.voiceOutputTarget
+                            updateWriteChips()
+                        }
+                        writeInput.setText(finalText)
+                        writeInput.setSelection(finalText.length.coerceAtMost(writeInput.text?.length ?: 0))
+                        scheduleWriteTranslate()
+                    }
+                },
+                onFinished = {
+                    setMicrophoneFgsActive(false)
+                    setMicVisualActive(false)
+                }
+            )
         }
         writeInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -3350,6 +3495,7 @@ class FloatingBubbleService : Service() {
     }
 
     private fun collapsePopup(immediate: Boolean = false) {
+        stopVoiceDictationIfActive()
         batchTranslationJob?.cancel()
         snapshotLoadJob?.cancel()
         writeTranslationJob?.cancel()

@@ -605,6 +605,15 @@ class GeminiConversionProvider(
     }
 
     private fun buildPromptWithDirection(text: String, direction: TranslationDirection): String {
+        if (com.manglish.app.domain.engine.MultiTierConversionEngine.containsMalayalamScript(text)) {
+            return when (direction) {
+                TranslationDirection.FORCE_MANGLISH_TO_ENGLISH ->
+                    "Translate the following spoken Malayalam (or mixed Malayalam-English) dictation into clear, natural English. Restore any phonetically transcribed English words to standard English spelling:\n$text"
+                TranslationDirection.AUTO,
+                TranslationDirection.FORCE_ENGLISH_TO_MANGLISH ->
+                    "Convert the following spoken Malayalam (or mixed Malayalam-English) dictation into natural colloquial Manglish written STRICTLY in Latin/English letters ONLY (zero Malayalam Unicode characters). Restore any phonetically transcribed English loanwords (e.g., 'മീറ്റിംഗ്' -> 'meeting', 'ഓഫീസ്' -> 'office', 'സെറ്റ്' -> 'set') to normal English spelling:\n$text"
+            }
+        }
         return when (direction) {
             TranslationDirection.FORCE_ENGLISH_TO_MANGLISH ->
                 "Translate the following English text to natural colloquial Manglish (Latin alphabet only):\n$text"

@@ -10,6 +10,9 @@
 -keep class com.manglish.app.domain.model.** { *; }
 -keep class com.manglish.app.engine.mapper.** { *; }
 
+# Preserve TinyASR JNI bindings
+-keep class io.github.cayde6.tinyasr.** { *; }
+
 # Strip Android Log calls in Release
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
